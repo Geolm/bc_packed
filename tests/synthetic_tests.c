@@ -191,27 +191,36 @@ TEST identical_colors(void)
 }
 
 //-----------------------------------------------------------------------------------------------------------------------------
-// Identical endpoints all sharing the same non-zero uniform index word: the whole-image
-// flat-index value (mode 1, value 2) stored in the stream header
+// Identical endpoints all sharing the same uniform index word: the whole-image
+// flat-index value (mode 1) stored in the stream header, for each of the four 2-bit values
 TEST identical_colors_uniform_value(void)
 {
     bc1_block* image = malloc(TEST_IMAGE_SIZE * sizeof(bc1_block));
     if (!image)
         return GREATEST_TEST_RES_FAIL;
 
-    for(uint32_t i=0; i<TEST_IMAGE_SIZE; ++i)
+    for(uint8_t value = 0; value < 4; ++value)
     {
-        uint16_t c = (uint16_t)(i * 0x1F);
-        image[i] = (bc1_block)
+        for(uint32_t i=0; i<TEST_IMAGE_SIZE; ++i)
         {
-            .color = {c, c},
-            .indices = 0x22222222
-        };
+            uint16_t c = (uint16_t)(i * 0x1F);
+            image[i] = (bc1_block)
+            {
+                .color = {c, c},
+                .indices = (uint32_t)value * 0x55555555u
+            };
+        }
+
+        greatest_test_res res = roundtrip(image, TEST_IMAGE_WIDTH, TEST_IMAGE_HEIGHT);
+        if (res != GREATEST_TEST_RES_PASS)
+        {
+            free(image);
+            return res;
+        }
     }
 
-    greatest_test_res res = roundtrip(image, TEST_IMAGE_WIDTH, TEST_IMAGE_HEIGHT);
     free(image);
-    return res;
+    return GREATEST_TEST_RES_PASS;
 }
 
 //-----------------------------------------------------------------------------------------------------------------------------
@@ -229,7 +238,7 @@ TEST identical_colors_divergent(void)
         image[i] = (bc1_block)
         {
             .color = {c, c},
-            .indices = (i & 1) ? 0x11111111 : 0x00000000
+            .indices = (i & 1) ? 0x55555555 : 0x00000000
         };
     }
 
@@ -279,7 +288,7 @@ TEST identical_colors_mixed(void)
             image[i] = (bc1_block)
             {
                 .color = {c, c},
-                .indices = 0x33333333
+                .indices = 0xFFFFFFFF
             };
         }
         else

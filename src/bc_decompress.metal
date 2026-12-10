@@ -569,7 +569,7 @@ kernel void bcp_decompress_bc1(const device uint8_t* input [[buffer(0)]],
             // the full reference + mask + differences
             uint32_t indices;
             if ((current_color0 == current_color1) && flat_index_mode)
-                indices = (uint32_t)flat_index_value * 0x11111111u;
+                indices = (uint32_t)flat_index_value * 0x55555555u;
             else
             {
                 uint8_t reference = decode_symbol(&compressed_stream, &reference_model);

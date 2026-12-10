@@ -1338,7 +1338,7 @@ void init_static_models(bcp_context* ctx, const void* input, uint32_t width_bloc
                 if (current->color[0] == current->color[1])
                 {
                     const uint8_t value = (uint8_t)(current->indices & 3);
-                    if (current->indices != (uint32_t)value * 0x11111111u)
+                    if (current->indices != (uint32_t)value * 0x55555555u)
                         non_uniform_flat = true;
                     if (!flat_block)
                         flat_value = value;
@@ -2924,7 +2924,7 @@ static bool bcp_decompress_bc1_impl(bcp_context* ctx, const void* input, size_t 
             // the full reference + mask + differences
             const bool flat = (current->color[0] == current->color[1]);
             if (flat && ctx->bc1_index_mode)
-                current->indices = (uint32_t)ctx->bc1_index_value * 0x11111111u;
+                current->indices = (uint32_t)ctx->bc1_index_value * 0x55555555u;
             else
             {
                 uint32_t reference = le_decode_symbol(&compressed_stream, &ctx->table_reference_model);
