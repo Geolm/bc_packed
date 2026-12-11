@@ -175,6 +175,11 @@ static inline void le_begin_decode(le_stream* s)
 //-----------------------------------------------------------------------------------------------------------------------------
 static inline void le_write_bits(le_stream* s, uint64_t data, uint8_t num_bits)
 {
+    // past an overrun the reservoir is frozen: without this guard bits_available would grow
+    // without bound and the shift below would be undefined
+    if (s->status != LE_OK)
+        return;
+
     s->bit_reservoir |= (data & ((1ULL << num_bits) - 1ULL)) << s->bits_available;
     s->bits_available += num_bits;
     if (s->bits_available >= 32)
@@ -184,6 +189,9 @@ static inline void le_write_bits(le_stream* s, uint64_t data, uint8_t num_bits)
 //-----------------------------------------------------------------------------------------------------------------------------
 static inline void le_write_byte(le_stream* s, uint8_t value)
 {
+    if (s->status != LE_OK)
+        return;
+
     s->bit_reservoir |= ((uint64_t)value << s->bits_available);
     s->bits_available += 8;
     if (s->bits_available >= 32)
@@ -387,7 +395,8 @@ static inline uint8_t rice_decode(le_stream *s, uint8_t k, uint8_t q_escape)
 
     if (q >= q_limit)
     {
-        if (s->bits_available < (q_limit + 1)) 
+        // bound the shift: a crafted q_escape could reach 64
+        if ((q_limit + 1) >= 64 || s->bits_available < (q_limit + 1))
         {
             s->status = LE_BUFFER_OVERRUN;
             return 0;
@@ -398,7 +407,8 @@ static inline uint8_t rice_decode(le_stream *s, uint8_t k, uint8_t q_escape)
     }
 
     uint32_t total_bits = q + 1 + k;
-    if (s->bits_available < total_bits) 
+    // bound the shift: a crafted q / k pair could reach 64
+    if ((total_bits >= 64) || (s->bits_available < total_bits))
     {
         s->status = LE_BUFFER_OVERRUN;
         return 0;
@@ -1422,14 +1432,14 @@ void init_static_models(bcp_context* ctx, const void* input, uint32_t width_bloc
                 if (use_top && y > tb.y0)
                     color_reference = (const bc1_block*) input + ((y - 1) * width_blocks + zigzag_x) * block_stride;
 
+                // a miss adds nothing: pass A already weighed every block, the enabled-strip
+                // subtraction below removes the matched deltas from that set
                 if (color_dict_match(&dict, position, color_pair(current)) > 0)
                 {
                     // a match: the flag + reference replaces the six deltas, weigh the two
                     savings += (int64_t)color_delta_cost(ctx, current, color_reference) - color_ref_bits(position);
                     color_hists_add(&matched, current, color_reference);
                 }
-                else
-                    color_hists_add(&hist, current, color_reference);
 
                 dict.entry[position & COLOR_DICT_MASK] = color_pair(current);
                 previous = *current;
@@ -1763,10 +1773,10 @@ typedef struct bc4_hists
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
 #endif
-static void bc4_init_models(bcp_context* ctx, const void* image, uint32_t width_blocks, uint32_t height_blocks, uint32_t num_strips, uint32_t num_channels, uint32_t block_stride)
+static bool bc4_init_models(bcp_context* ctx, const void* image, uint32_t width_blocks, uint32_t height_blocks, uint32_t num_strips, uint32_t num_channels, uint32_t block_stride)
 {
     if (!hashmap_ensure(ctx, (uint32_t)BCP_MAX_CHANNELS * BC4_DICT_MAP_SIZE))
-        return;
+        return false;
 
     bc4_hists hist[BCP_MAX_CHANNELS] = { 0 };
     uint32_t esc_hist[BCP_MAX_CHANNELS][2][256] = { 0 }; // endpoint deltas of the MTF-escaped blocks
@@ -2062,6 +2072,8 @@ static void bc4_init_models(bcp_context* ctx, const void* image, uint32_t width_
         if (ctx->bc4_dict_enable[c] == 0)
             le_static_model_init(&ctx->bc4_dict_rank_model[c], NULL, BC4_DICT_SIZE + 1); // no tile enabled: a dummy 1-symbol model, never used
     }
+
+    return true;
 }
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC diagnostic pop
@@ -2120,7 +2132,8 @@ static size_t bcp_compress_bc45(bcp_context* ctx, const void* image, uint32_t wi
     const uint32_t height_blocks = height / 4;
     const uint32_t width_blocks = width / 4;
 
-    bc4_init_models(ctx, image, width_blocks, height_blocks, *num_strips, num_channels, block_stride);
+    if (!bc4_init_models(ctx, image, width_blocks, height_blocks, *num_strips, num_channels, block_stride))
+        return 0;
 
     byte_stream stream = {.buffer = output, .length = output_length, .pos = 0};
 
@@ -2315,13 +2328,17 @@ static size_t bcp_compress_bc45(bcp_context* ctx, const void* image, uint32_t wi
         }
 
         size_t strip_size = le_end_encode(&compressed_stream);
-        assert(strip_size < 262144); // if it happens, there is a problem somewhere else
 
         stream.pos += strip_size;
 
         stream_align(&stream, sizeof(uint32_t));
 
         if (compressed_stream.status == LE_BUFFER_OVERRUN)
+            return 0;
+
+        // the uint16 offset delta cannot represent 65536 dwords or more: fail cleanly rather
+        // than truncate, a corrupt offset table would decode to garbage while looking valid
+        if ((stream.pos - previous_offset) > 65535 * sizeof(uint32_t))
             return 0;
     }
 
@@ -2753,13 +2770,17 @@ static size_t bcp_compress_bc1_impl(bcp_context* ctx, const void* bc1_image, uin
         }
 
         size_t strip_size = le_end_encode(&compressed_stream);
-        assert(strip_size < 262144); // if it happens, there is a problem somewhere else
 
         stream.pos += strip_size;
 
         stream_align(&stream, sizeof(uint32_t));
 
         if (compressed_stream.status == LE_BUFFER_OVERRUN)
+            return 0;
+
+        // the uint16 offset delta cannot represent 65536 dwords or more: fail cleanly rather
+        // than truncate, a corrupt offset table would decode to garbage while looking valid
+        if ((stream.pos - previous_offset) > 65535 * sizeof(uint32_t))
             return 0;
     }
 

@@ -1910,6 +1910,129 @@ TEST oversized_top_table(void)
     return res;
 }
 
+//-----------------------------------------------------------------------------------------------------------------------------
+// 8192x4096 of random content: 32768 blocks per strip, ~350 KiB of payload per strip for
+// incompressible content, past the 256 KiB the uint16 dword-delta strip offsets can represent
+// (regression: the assert aborted the process, and under -DNDEBUG the truncated offsets made the
+// compressor return the corrupt stream as a success). compression must fail cleanly with 0
+TEST oversized_strip(void)
+{
+    const uint32_t width = 8192;
+    const uint32_t height = 4096;
+    const size_t num_blocks = (width / 4) * (height / 4);
+
+    bc1_block* image = malloc(num_blocks * sizeof(bc1_block));
+    if (!image) return GREATEST_TEST_RES_FAIL;
+
+    uint32_t rng_state = 0xC3B5A7E1u;
+    for (size_t i = 0; i < num_blocks; ++i)
+    {
+        uint32_t r1 = splitmix32(&rng_state);
+        uint32_t r2 = splitmix32(&rng_state);
+
+        image[i] = (bc1_block)
+        {
+            .color = { (uint16_t)(r1 & 0xFFFF), (uint16_t)(r1 >> 16) },
+            .indices = r2
+        };
+    }
+
+    bcp_context* ctx = bcp_init(NULL);
+    ASSERT(ctx != NULL);
+
+    const size_t cap = packed_bc1_maxsize(width, height);
+    uint8_t* buffer = malloc(cap);
+    ASSERT(buffer != NULL);
+
+    uint32_t num_strips = 0;
+    ASSERT(bcp_compress_bc1(ctx, image, width, height, buffer, cap, &num_strips) == 0);
+
+    free(buffer);
+    free(image);
+    bcp_terminate(ctx);
+
+    PASS();
+}
+
+//-----------------------------------------------------------------------------------------------------------------------------
+// a memory interface whose realloc always fails, for the OOM failure-path test
+static void* fail_realloc(void* old_ptr, size_t old_size, size_t new_size, void* user)
+{
+    (void)old_ptr; (void)old_size; (void)new_size; (void)user;
+    return NULL;
+}
+
+static void pass_free(void* ptr, void* user)
+{
+    (void)user;
+    free(ptr);
+}
+
+//-----------------------------------------------------------------------------------------------------------------------------
+// the documented compression failure contract: a memory interface whose realloc fails must make
+// both BC1 and BC4 return 0 (regression: bc4_init_models ignored the hashmap allocation failure
+// and the encoder then cleared a NULL dictionary map), and an undersized output buffer must
+// return 0 mid-stream (past an overrun the encoder must not keep shifting into a frozen
+// reservoir)
+TEST compress_failure_paths(void)
+{
+    const uint32_t width = 256;
+    const uint32_t height = 256;
+
+    bc1_block image[TEST_IMAGE_SIZE];
+    bc4_block image4[TEST_IMAGE_SIZE];
+    uint32_t rng_state = 0x77C4D1A5u;
+    for (uint32_t i = 0; i < TEST_IMAGE_SIZE; ++i)
+    {
+        uint32_t r1 = splitmix32(&rng_state);
+        uint32_t r2 = splitmix32(&rng_state);
+
+        image[i] = (bc1_block) { .color = {red, cyan}, .indices = r1 };
+
+        image4[i].endpoint[0] = 0x10;
+        image4[i].endpoint[1] = 0x20; // distinct endpoints: mode 0, every block emits its payload
+        for (uint32_t j = 0; j < 6; ++j)
+            image4[i].indices[j] = (uint8_t)(r2 >> (8 * (j & 3)));
+    }
+
+    // part 1: the realloc failure — BC1 propagates it, BC4 must too
+    bcp_mem_interface mem;
+    mem.malloc_fn = partial_mem_malloc;
+    mem.realloc_fn = fail_realloc;
+    mem.free_fn = pass_free;
+    mem.user = NULL;
+
+    bcp_context* ctx = bcp_init(&mem);
+    ASSERT(ctx != NULL);
+
+    const size_t cap1 = packed_bc1_maxsize(width, height);
+    const size_t cap4 = packed_bc4_maxsize(width, height);
+    uint8_t* buffer = malloc(cap1 > cap4 ? cap1 : cap4);
+    ASSERT(buffer != NULL);
+
+    uint32_t num_strips = 0;
+    ASSERT(bcp_compress_bc1(ctx, image, width, height, buffer, cap1, &num_strips) == 0);
+    ASSERT(bcp_compress_bc4(ctx, image4, width, height, buffer, cap4, &num_strips) == 0);
+
+    bcp_terminate(ctx);
+
+    // part 2: the undersized output — the header fits, the random-index strips overrun it
+    bcp_context* ctx2 = bcp_init(NULL);
+    ASSERT(ctx2 != NULL);
+
+    const size_t small = 1024;
+    uint8_t* buffer_small = malloc(small);
+    ASSERT(buffer_small != NULL);
+
+    ASSERT(bcp_compress_bc1(ctx2, image, width, height, buffer_small, small, &num_strips) == 0);
+
+    free(buffer_small);
+    free(buffer);
+    bcp_terminate(ctx2);
+
+    PASS();
+}
+
 
 //-----------------------------------------------------------------------------------------------------------------------------
 SUITE(suite_synthetic)
@@ -1962,4 +2085,6 @@ SUITE(suite_synthetic)
     RUN_TEST(corrupt_strip_offsets);
     RUN_TEST(crafted_bc4_alphabet);
     RUN_TEST(oversized_top_table);
+    RUN_TEST(oversized_strip);
+    RUN_TEST(compress_failure_paths);
 }

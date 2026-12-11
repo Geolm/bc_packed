@@ -14,7 +14,7 @@ extern "C" {
 // version
 #define BC_PACKED_MAJOR 2
 #define BC_PACKED_MINOR 1
-#define BC_PACKED_PATCH 9
+#define BC_PACKED_PATCH 10
 
 
 //----------------------------------------------------------------------------------------------------------------------------
@@ -49,7 +49,8 @@ void bcp_terminate(bcp_context* ctx);
 // Upper bound of the compressed stream size for a given texture, in bytes, for regular
 // content: the worst-case stream header plus 2x the standard BC1 size. Highly
 // incompressible content can still exceed it; bcp_compress_bc1 returns 0 when the
-// [output] buffer is too small.
+// [output] buffer is too small, or when one strip exceeds 256 KiB (the strip
+// offsets are uint16 dword deltas).
 size_t packed_bc1_maxsize(uint32_t width, uint32_t height);
 
 //----------------------------------------------------------------------------------------------------------------------------
@@ -76,7 +77,8 @@ bool bcp_decompress_bc1(bcp_context* ctx, const void* input, size_t input_length
 // regular content: the worst-case stream header plus 2x the standard block size, 16 bytes
 // per 4x4 block for BC4 and 32 for BC5 (packed_bc5_maxsize = 2 x packed_bc4_maxsize).
 // Highly incompressible content can still exceed it; bcp_compress_bc4 / bcp_compress_bc5
-// return 0 when the [output] buffer is too small.
+// return 0 when the [output] buffer is too small, or when one strip exceeds 256 KiB (the
+// strip offsets are uint16 dword deltas).
 size_t packed_bc4_maxsize(uint32_t width, uint32_t height);
 size_t packed_bc5_maxsize(uint32_t width, uint32_t height);
 

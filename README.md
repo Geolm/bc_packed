@@ -193,11 +193,13 @@ distance = popcount(block_indices XOR table_entry)
 * Global mode decided in the first pass: mode 1 iff at least one block has identical endpoints and every such block holds the same value.
 * Mode 1: a flat block stores no index payload; the header value expands to all 16 indices on decode.
 * Header: one byte `mode | value << 1` after the top-table size.
+* Compatibility (v2.1.7): the value expands to the true uniform word (`value * 0x55555555`, all 16 indices equal). Streams written by v2.1.6 or earlier with mode 1 and value 1–3 do not decode identically in v2.1.7+, in either direction.
 
 ### Stream
 
 * Self-describing: no width / height / format in the stream — the user stores that.
 * Output buffer ≥ `packed_bc1_maxsize(w, h) = (w/4) * (h/4) * 16 + 3820` (2× standard BC1 payload estimate + the worst-case 3820-byte header; actual streams are much smaller, highly incompressible content can still exceed the bound — the compressor returns 0 then).
+* Strip offsets are uint16 deltas in dword units: a strip whose payload reaches 256 KiB cannot be represented, the compressor returns 0 then (regular content stays far below; it takes an incompressible image above roughly 5000×5000 to reach it).
 
 ## BC4 / BC5
 
