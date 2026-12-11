@@ -1877,6 +1877,39 @@ TEST crafted_bc4_alphabet(void)
     PASS();
 }
 
+//-----------------------------------------------------------------------------------------------------------------------------
+// 4100x4096 of random content: 1,049,600 distinct index words overflow the 2^20-slot top-table
+// hashmap, and the unbounded linear probe of hashmap_find had no full-table exit (regression: the
+// compressor hung forever in build_top_table). the insert guard skips words once the table is
+// full; the roundtrip must stay byte-exact
+TEST oversized_top_table(void)
+{
+    const uint32_t width = 4100; // 1025 x 1024 blocks, just over the 2^20 slots
+    const uint32_t height = 4096;
+    const size_t num_blocks = (width / 4) * (height / 4);
+
+    bc1_block* image = malloc(num_blocks * sizeof(bc1_block));
+    if (!image) return GREATEST_TEST_RES_FAIL;
+
+    uint32_t rng_state = 0x5A5A5A5Au;
+    for (size_t i = 0; i < num_blocks; ++i)
+    {
+        uint32_t r1 = splitmix32(&rng_state);
+        uint32_t r2 = splitmix32(&rng_state);
+
+        image[i] = (bc1_block)
+        {
+            .color = { (uint16_t)(r1 & 0xFFFF), (uint16_t)(r1 >> 16) },
+            .indices = r2
+        };
+    }
+
+    enum greatest_test_res res = roundtrip(image, width, height);
+    free(image);
+
+    return res;
+}
+
 
 //-----------------------------------------------------------------------------------------------------------------------------
 SUITE(suite_synthetic)
@@ -1928,4 +1961,5 @@ SUITE(suite_synthetic)
     RUN_TEST(truncated_bc1_stream);
     RUN_TEST(corrupt_strip_offsets);
     RUN_TEST(crafted_bc4_alphabet);
+    RUN_TEST(oversized_top_table);
 }

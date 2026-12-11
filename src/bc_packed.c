@@ -1102,11 +1102,19 @@ void build_top_table(hashmap_entry* hashmap, const void* input, uint32_t num_blo
         hashmap[i].count = 0;
 
     // insert all blocks indices in the hashmap
+    uint32_t occupied = 0;
     for(uint32_t i=0; i<num_blocks; ++i)
     {
         const bc1_block* b = (const bc1_block*) input + i * block_stride;
 
+        // a full table leaves no empty slot for the probe chain to stop at: skip the new
+        // words, they simply never become top-table candidates
+        if (occupied == HASHMAP_SIZE)
+            continue;
+
         uint32_t index = hashmap_find(hashmap, HASHMAP_SIZE, b->indices);
+        if (hashmap[index].count == 0)
+            occupied++;
         hashmap[index].key = b->indices;
         hashmap[index].count++;
     }
