@@ -10,9 +10,10 @@ with two full-assignment Lloyd rounds (exp 15), per-model raw-byte `q_escape` fi
 the Rice `k` (exp 18, one header byte per model). Measured on the `suite_image` set (74 images):
 **1.44:1** average compression ratio (1.4438, byte-weighted 1.3900), 14/14 tests pass. (Before
 exp 18 the baseline was 1.4363 / 1.3840 on this suite; before exp 15 it was 1.4341 / 1.3830;
-before exp 11 it was 1.4102 / 1.3688.) Superseded pending decision: exp 19 (contextual color
-models on red/blue, 3 buckets, format v2) measures 1.4583 / 1.4151 with 74/74 improved, in the
-tree, CPU decompression neutral — awaiting the user's keep/revert call.
+before exp 11 it was 1.4102 / 1.3688.) Superseded: exp 19 (contextual color
+models on red/blue, 3 buckets, format v2) was kept — 1.4583 / 1.4151 with 74/74 improved,
+CPU decompression neutral, in the shipped tree (extended by a second-level context on endpoint
+1's green delta) and mirrored by the GPU kernels.
 
 Splitting the 3 shared color models into one set per endpoint (6 models, +3 model headers in the
 stream) beat the 3-model baseline: colors payload −0.41%, total stream −0.105%, average ratio
@@ -886,13 +887,14 @@ pure mutual information minus ≈8 rank tables of header. It is the same mechani
 shipped per-endpoint split (3 → 6 models) with a *content-derived* key instead of a positional
 one — and unlike exp 6/8b the context is genuinely predictive, so 74/74 improve.
 
-**Pending decision (the user's call, code in place, nothing reverted):** the trade is now
-almost pure win on the CPU yardstick: +1.0% size, 74/74 improved, decompression neutral. The
-GPU decoder (not in this tree) must still adopt the 17-model header and the context selection.
-If kept: new baseline 1.4583 / 1.4151, stream format v2. The leftover size vs the 5-bucket cut
-(≈0.76%) is the price of dropping the green contexts and halving the buckets; the remaining
-tuning knobs are the bucket boundaries (3 is a first guess) and, if the user ever wants the
-size back, re-adding a green context measured per symbol.
+**Kept (shipped, nothing reverted):** the trade was almost pure win on the CPU yardstick: +1.0%
+size, 74/74 improved, decompression neutral. The GPU kernels adopted the context selection and
+the model header. New baseline 1.4583 / 1.4151, stream format v2. A second-level context on
+endpoint 1's green delta (the sign of endpoint 0's) was added on top — the shipped design the
+README describes. The leftover size vs the 5-bucket cut (≈0.76%) is the price of dropping the
+green contexts and halving the buckets; the remaining tuning knobs are the bucket boundaries
+(3 is a first guess) and, if the size ever needs to come back, re-adding a green context
+measured per symbol.
 
 ---
 
@@ -1234,11 +1236,11 @@ real lever in that family (the full-assignment rounds, kept). Do not re-litigate
 The per-row color-predictor lead is **resolved by exp. 17 and closed**: per-row measures zero
 payload gain over per-strip (exp. 11) plus a flag-word cost, 0/74 win. Do not re-litigate.
 
-The contextual / joint coding lead is **measured by exp 19 and now a pending decision, not an
-open lead**: the final cut (three green-delta context buckets on red/blue only, greens
-uncontexted) is +1.01% average / 1.4151 byte-weighted, 74/74 improved, CPU decompression
-neutral, in the tree — awaiting the user's keep/revert call. What remains once the exp 19
-verdict lands: (1) the uncaptured slice of the colors gap (finer/wider bucket boundaries,
+The contextual / joint coding lead is **resolved by exp 19 and kept**: the final cut (three
+green-delta context buckets on red/blue only, greens uncontexted) is +1.01% average / 1.4151
+byte-weighted, 74/74 improved, CPU decompression neutral, shipped in the tree and mirrored by
+the GPU kernels (a second-level context on endpoint 1's green delta was added on top). What
+remains of the lead: (1) the uncaptured slice of the colors gap (finer/wider bucket boundaries,
 further context candidates — e.g. the previous block's chroma for the current chroma, or the
 dropped green contexts re-added with measured per-symbol value); (2) the entropy-coder swap
 (Rice → range coder), the only lever that also touches the reference / mask / difference

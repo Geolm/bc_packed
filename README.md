@@ -95,7 +95,7 @@ Shared by all formats. Each model: symbol count, Rice `k`, raw-byte escape `q_es
 
 * `tile s = (tx, ty) = (s % gx, s / gx)`; `gx` = 8 / 4 / 2 / 1 for `width_blocks` 32+ / 16+ / 8+ / less, `gy = 64 / gx`; derived from the width only.
 * The even split covers every row and column even when the grid is not a multiple of the tile size.
-* Each thread loads the same 21 models (`le_static_model_load`); no adaptive state to sync.
+* Each thread loads the same 21 models; no adaptive state to sync.
 * 63 `uint16` tile offsets in the stream (dword deltas from the previous tile; tile 0's is implicit).
 
 ### Endpoints
@@ -142,7 +142,7 @@ One bit per tile in the header:
 ```
 
 * A pre-pass sums each predictor's |delta| magnitude per tile; the cheaper one wins.
-* 74-image suite: 1.41 → 1.43 (colors −2.7%), 58/74 improve, worst −0.01%.
+* 74-image suite: 1.41 → 1.43 (colors −2.7%), 58/74 improve, worst −0.05%.
 * Row-above removes the serial zigzag chain: a whole row decodes in parallel.
 
 ### Color-pair dictionary
@@ -198,6 +198,7 @@ distance = popcount(block_indices XOR table_entry)
 ### Stream
 
 * Self-describing: no width / height / format in the stream — the user stores that.
+* `width >= 16`, `height >= 256` (multiples of 4).
 * Output buffer ≥ `packed_bc1_maxsize(w, h) = (w/4) * (h/4) * 16 + 3820` (2× standard BC1 payload estimate + the worst-case 3820-byte header; actual streams are much smaller, highly incompressible content can still exceed the bound — the compressor returns 0 then).
 * Strip offsets are uint16 deltas in dword units: a strip whose payload reaches 256 KiB cannot be represented, the compressor returns 0 then (regular content stays far below; it takes an incompressible image above roughly 5000×5000 to reach it).
 
@@ -210,7 +211,7 @@ flowchart LR
     A["standard BC4/BC5<br/>8 B per channel per 4x4 block"] --> P1
     subgraph CPU["CPU compressor"]
         direction LR
-        P1["pre-passes<br/>histograms, MTF-8, flat,<br/>dictionary decisions"] --> FIT["fit 70 models / channel<br/>rank, k, q_escape"]
+        P1["pre-passes<br/>histograms, MTF-8, flat,<br/>dictionary decisions"] --> FIT["fit 69 models / channel<br/>rank, k, q_escape"]
         FIT --> P2["encode 64 tile streams"]
     end
     P2 --> S[("stream")]
@@ -260,8 +261,7 @@ rank 8     → escape: the two wrapped endpoint deltas; the new pair is inserted
 ```text
 index 0:  static 8-symbol model (the Rice/raw fallback of the fitter is the self-gate)
 index i:  symbol = prediction XOR index[i], static 8-symbol model
-          prediction = index[i-1]   (left)
-                       index[i-4]   (above, rows at offset 4/8/12)
+          prediction = index[i-1]   (left; at a row start, index[i-4], the one above)
           context    = left * 8 + top  →  64 models + 1 first-index model per channel
 ```
 
@@ -304,7 +304,7 @@ BC1 color + BC4 alpha in the standard D3D layout, 16 bytes per 4×4 block. Entry
 * **Scheme** — composition of the two pipelines: BC1 on the color half, single-channel BC4 on the alpha half. No payload logic, model, or context state is new — the tiles, zigzag chains, predictors, top table, dictionaries, and models are all the existing ones, fitted on their own half.
 * **Stream** — self-describing: a u32 LE prefix (BC1 substream size), then the BC1 stream of the color half, then the BC4 stream of the alpha half (1 channel). Each substream is self-contained; the halves share the 64-tile split, so one `bcp_decompress_bc3` call decodes one tile of both.
 * **Status** — CPU only (BC3 is niche; no Metal decoder, the BC1/BC4 kernels cover the two halves). `width >= 16`, `height >= 256`. Output buffer ≥ `packed_bc3_maxsize` (2× 32 bytes per 4×4 block) + 4-byte prefix.
-* **Validation** — byte-exact on CPU: 4 synthetic 256×256 roundtrips (flat / checkerboard / gradient / random, both halves at once); 2 albedo + alpha maps (`images/bc3`), suite average must stay above 2.7:1 — measured **4.4413:1** (4.8761:1 leak-stain_albedo, 4.0064:1 leaves).
+* **Validation** — byte-exact on CPU: 5 synthetic 256×256 roundtrips (flat / flat-index uniform / checkerboard / gradient / random, both halves at once); 2 albedo + alpha maps (`images/bc3`), suite average must stay above 2.7:1 — measured **4.4484:1** (4.8767:1 leak-stain_albedo, 4.0201:1 leaves).
 
 ## Images
 

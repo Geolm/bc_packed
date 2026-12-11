@@ -25,13 +25,14 @@
 // buffer(2): constant decode_args_t
 //
 // The stream layout parsed here mirrors the CPU compressors / decompressors:
-//   BC1       [19 static models][top table size u8][flat index mode + value u8][4-align][strip seed u32]
+//   BC1       [21 static models][top table size u8][flat index mode + value u8][4-align][strip seed u32]
 //             [strip predictor u64][strip dict enable u64][top table u32s][2-align][63 strip offsets u16,
 //             deltas in dword units][4-align][strip bitstreams]
 //   BC4 / BC5 per channel: [2 endpoint models][endpoint MTF-8 model (9 symbols)][first-index model (8
-//             symbols)][64 index models] then [strip seed, 2 bytes per channel][flat index mode + value
-//             + MTF-8 enable, 1 byte per channel][2-align][63 strip offsets u16, deltas in dword units]
-//             [4-align][strip bitstreams]
+//             symbols)][index-word dictionary rank model (256 symbols)][64 index models] then
+//             [strip seed, 2 bytes per channel][flat index mode + value + MTF-8 enable, 1 byte per
+//             channel][4-align][dictionary enable u64 per channel][2-align][63 strip offsets u16,
+//             deltas in dword units][4-align][strip bitstreams]
 //
 // The flat index mode (bit 0 of the mode + value byte, the value in the upper bits) is decided once per
 // stream (per channel for BC4 / BC5) in the first pass: 1 when at least one block has identical
@@ -47,9 +48,15 @@
 // first index of a non-flat block is the symbol of the per-channel 8-symbol first-index model,
 // instead of the raw 3-bit field.
 //
-// On a corrupted stream the decode runs to completion and the output is garbage, mirroring the
-// CPU version which only reports the failure after the whole strip was decoded. A valid stream
-// always decodes bit-identically to the CPU version.
+// The per-tile index-word dictionary enable (one u64 per channel, u32-aligned after the header
+// bytes) selects the tiles whose payload blocks write one 256-symbol rank of the block's 48-bit
+// index word instead of the full payload (0..254 = the word at that position of the per-tile
+// move-to-front list, 255 = the escape, the full payload below).
+//
+// On a corrupted stream the kernel cannot report the failure (no error channel): it bails out
+// early on a malformed header or decodes garbage on a corrupted bitstream. The CPU decoder
+// returns false in both cases (a bitstream overrun only after the whole strip was decoded).
+// A valid stream always decodes bit-identically to the CPU version.
 //-----------------------------------------------------------------------------------------------------------------------------
 
 #include <metal_stdlib>
@@ -376,7 +383,7 @@ kernel void bcp_decompress_bc1(const device uint8_t* input [[buffer(0)]],
 
     //-------------------------------------------------------------------------------------------------------------------------
     // load the static models: contextual red, green, and blue per endpoint (3 contexts each) —
-    // 16 color models — then the index models
+    // 18 color slots, 16 distinct — then the index models
     model_t red[6], green[6], blue[6];
     model_t reference_model, mask_model, difference_model;
 
