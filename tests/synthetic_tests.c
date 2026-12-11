@@ -1979,8 +1979,17 @@ TEST compress_failure_paths(void)
     const uint32_t width = 256;
     const uint32_t height = 256;
 
-    bc1_block image[TEST_IMAGE_SIZE];
-    bc4_block image4[TEST_IMAGE_SIZE];
+    // heap: two 512 KiB images on the stack overflow the 1 MiB default stack of a
+    // Windows executable (the single-image tests fit, this one needs both at once)
+    bc1_block* image = (bc1_block*)malloc(TEST_IMAGE_SIZE * sizeof(bc1_block));
+    bc4_block* image4 = (bc4_block*)malloc(TEST_IMAGE_SIZE * sizeof(bc4_block));
+    if (!image || !image4)
+    {
+        free(image);
+        free(image4);
+        return GREATEST_TEST_RES_FAIL;
+    }
+
     uint32_t rng_state = 0x77C4D1A5u;
     for (uint32_t i = 0; i < TEST_IMAGE_SIZE; ++i)
     {
@@ -2029,6 +2038,8 @@ TEST compress_failure_paths(void)
     free(buffer_small);
     free(buffer);
     bcp_terminate(ctx2);
+    free(image);
+    free(image4);
 
     PASS();
 }
