@@ -86,14 +86,37 @@ typedef struct le_model
 } le_model;
 
 //-----------------------------------------------------------------------------------------------------------------------------
-// pull bytes into the reservoir until it's full enough for any standard read
+// pull bytes into the reservoir until it's full enough for any standard read. The byte sequence is
+// the one of a byte-at-a-time refill (same count, same order, same stop condition, so a corrupted
+// stream overruns identically), fetched 4 bytes at a time while at least 4 remain
 static inline void le_refill(le_stream* s)
 {
     while (s->bits_available <= 56 && s->position < s->size)
     {
-        s->bit_reservoir |= ((uint64_t)s->buffer[s->position]) << s->bits_available;
-        s->bits_available += 8;
-        s->position++;
+        // bytes the byte-at-a-time loop would add before bits_available exceeds 56, clamped to the buffer;
+        // bits_available + 8 * take <= 64 holds by the take formula, the reservoir never overflows
+        uint32_t take = ((uint32_t)(56 - s->bits_available) >> 3) + 1;
+        uint32_t have = (uint32_t)(s->size - s->position);
+        if (take > have)
+            take = have;
+
+        while (take >= 4)
+        {
+            uint32_t word;
+            memcpy(&word, &s->buffer[s->position], sizeof(word));
+            s->bit_reservoir |= (uint64_t)word << s->bits_available;
+            s->bits_available += 32;
+            s->position += 4;
+            take -= 4;
+        }
+
+        while (take > 0)
+        {
+            s->bit_reservoir |= ((uint64_t)s->buffer[s->position]) << s->bits_available;
+            s->bits_available += 8;
+            s->position++;
+            take--;
+        }
     }
 }
 

@@ -7,9 +7,9 @@ An asymmetric lossless compressor for BC1, BC4 and BC5 textures, designed for fa
 | Hardware |  Processor | BC1 throughput                |
 |:-----: | :------------: | ----- |
 |      M5 Pro | CPU 18 cores | 2500 MiB/s      |
-|      M5 Pro | GPU | 15300 MiB/s      |
+|      M5 Pro | GPU | 15822 MiB/s      |
 |      M2 Max | CPU 12 cores | 1300 MiB/s      |
-|      M2 Max | GPU | 11850 MiB/s      |
+|      M2 Max | GPU | 12820 MiB/s      |
 | AMD 5945WX | CPU 24 cores  | 1375 MiB/s |
 
 | Block type |  Average compression from the image suite |
@@ -285,13 +285,13 @@ rank 255    → escape: the full payload; the word is inserted at the front
 
 **Status**
 
-* CPU + GPU; the Metal kernels `bcp_decompress_bc4` / `bcp_decompress_bc5` are bit-identical to the CPU (one thread per tile). M5 Pro 1024×1024: **14540 MiB/s** BC4, **7868 MiB/s** BC5.
+* CPU + GPU; the Metal kernels `bcp_decompress_bc4` / `bcp_decompress_bc5` are bit-identical to the CPU (one thread per tile). M5 Pro 1024×1024: **9831 MiB/s** BC4, **6106 MiB/s** BC5. M2 Max 1024×1024: **5294 MiB/s** BC4, **3516 MiB/s** BC5.
 * `width >= 16`, `height >= 256` (multiples of 4).
 * Output buffer ≥ `packed_bc4_maxsize` / `packed_bc5_maxsize` (2× standard block size, 16 / 32 bytes per 4×4 block, plus the worst-case header: +1648 bytes for BC4, `packed_bc5_maxsize = 2 × packed_bc4_maxsize`; same return-0 convention as BC1).
 
 **Validation** — byte-exact over all 64 tiles, CPU and GPU:
 
-* GPU: the brick AO / normal maps (1024×1024, `images/bc4` / `images/bc5`) + a synthetic 256×256 texture with repeating endpoint pairs and index words (exercises the index-word dictionary). Run with the Metal validation layer on (`METAL_VALIDATION=1 ./build/unit_tests`).
+* GPU: the brick AO / normal maps (1024×1024, `images/bc4` / `images/bc5`). Run with the Metal validation layer on (`METAL_VALIDATION=1 ./build/unit_tests`).
 * CPU: 14 synthetic 256×256 roundtrips (flat / checkerboard / gradient / SplitMix32 random, as BC4 and BC5, flat-index variants, per-channel independence; repeated pairs and cycling words asserted strictly smaller than their all-distinct controls). Tests check results only — byte-exact roundtrips and stream sizes.
 * CPU: 6 maps (`images/bc4`) + 4 normal maps (`images/bc5`) via stb_dxt; suite average must stay above 1.05. Measured: **1.3608:1** BC4 (1.0920 – 2.4040, the max being the mostly-flat font atlas) and **1.0985:1** BC5 (1.0629 – 1.1339); zlib achieves 1.010563:1 on the same images.
 

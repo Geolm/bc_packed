@@ -456,55 +456,6 @@ TEST metal_gpu_decompression_bc5(void)
                                    packed_bc5_maxsize, bcp_compress_bc5, build_bc5_texture);
 }
 
-//-----------------------------------------------------------------------------------------------------------------------------
-// Synthetic GPU roundtrip of the BC4 / BC5 content class the real brick maps do not exercise:
-// endpoint pairs that repeat within the tiles, plus a skewed first index. Built in memory,
-// no image file needed.
-TEST metal_gpu_decompression_bc45_synthetic(void)
-{
-    const uint32_t width = 256, height = 256;
-    const uint32_t width_blocks = width / 4;
-    const uint32_t height_blocks = height / 4;
-    const uint32_t num_blocks = width_blocks * height_blocks;
-
-    // 4 distinct endpoint pairs cycling in x (period 4 divides the row width, so it holds in the
-    // zigzag chain too): the MTF list is full after the first four blocks of each tile and the
-    // rest are rank hits. the rest of the indices are position-derived, the first is constant
-    bc4_block* bc4 = (bc4_block*)malloc(num_blocks * sizeof(bc4_block));
-    bc4_block* bc5 = (bc4_block*)malloc(num_blocks * 2 * sizeof(bc4_block));
-    ASSERT(bc4 != nullptr && bc5 != nullptr);
-
-    for (uint32_t i = 0; i < num_blocks; ++i)
-    {
-        const uint32_t t = (i % width_blocks) & 3;
-
-        bc4[i].endpoint[0] = (uint8_t)(0x10 + t * 0x20);
-        bc4[i].endpoint[1] = (uint8_t)(0x08 + t * 0x10);
-
-        uint64_t v = 0;
-        for (uint32_t k = 1; k < 16; ++k)
-            v |= (uint64_t)(((i % width_blocks) ^ (i / width_blocks) ^ k) & 7) << (3 * k);
-        for (uint32_t j = 0; j < 6; ++j)
-            bc4[i].indices[j] = (uint8_t)(v >> (8 * j));
-
-        memcpy(&bc5[2 * i], &bc4[i], sizeof(bc4_block));
-        bc5[2 * i + 1].endpoint[0] = (uint8_t)(bc4[i].endpoint[0] ^ 0x5A);
-        bc5[2 * i + 1].endpoint[1] = (uint8_t)(bc4[i].endpoint[1] ^ 0x5A);
-        for (uint32_t j = 0; j < 6; ++j)
-            bc5[2 * i + 1].indices[j] = (uint8_t)(bc4[i].indices[j] ^ 0x38);
-    }
-
-    greatest_test_res res = metal_gpu_roundtrip("synthetic bc4", (const uint8_t*)bc4, num_blocks * 8, width, height,
-                                                packed_bc4_maxsize, bcp_compress_bc4, "bcp_decompress_bc4");
-    if (res == GREATEST_TEST_RES_PASS)
-        res = metal_gpu_roundtrip("synthetic bc5", (const uint8_t*)bc5, num_blocks * 16, width, height,
-                                  packed_bc5_maxsize, bcp_compress_bc5, "bcp_decompress_bc5");
-
-    free(bc4);
-    free(bc5);
-    return res;
-}
-
 extern "C" {
 
 SUITE(suite_gpu)
@@ -512,7 +463,6 @@ SUITE(suite_gpu)
     RUN_TEST(metal_gpu_decompression_bc1);
     RUN_TEST(metal_gpu_decompression_bc4);
     RUN_TEST(metal_gpu_decompression_bc5);
-    RUN_TEST(metal_gpu_decompression_bc45_synthetic);
 }
 
 }

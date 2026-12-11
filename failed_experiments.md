@@ -1146,6 +1146,85 @@ drop the per-tile local alphabet unless it grows beyond a marginal win.
 
 ---
 
+## 26. 64-bit multiply in the Metal shader (flat index expansion): backend compiler crash
+
+**Idea:** (GPU decode-speed work, v2.1.11) replace the BC4 / BC5 flat-block expansion loop
+(fill `idx[16]` then pack) with one closed form: replicate the 3-bit header value into all 16
+fields of the 48-bit index word with a single multiply.
+
+**Result:** `v = (uint64_t)value * 0x0101010101010101ull` crashed the Metal **backend** compiler
+deterministically: `newComputePipelineState` for `bcp_decompress_bc4` / `bc5` failed with
+"Compilation failed due to an interrupted connection: XPC_ERROR_CONNECTION_INTERRUPTED" after
+retries, while the `bc1` kernel compiled and ran in the same session. The offline `metal -c`
+frontend compile succeeds — the crash is in the AIR → Metal ISA backend. A step-by-step revert
+bisected the whole optimization pass down to this single expression (every other change compiled
+and ran). The constant was also wrong on its own: 0x0101...01 is a byte replication (sum of
+2^8i), not the 3-bit field replication (sum of 2^3i) the flat word needs.
+
+**Kept (the workaround):** one 32-bit multiply builds the word: `flat24 = value * 0x249249u`
+(0x249249 = sum of 8^i for i < 8; value ≤ 7 fills each field without carries), then
+`v = flat24 | (flat24 << 24)`. Exactness checked numerically for value 0..7.
+
+**Lesson:** do not use 64-bit integer multiplies in `bc_decompress.metal` — the backend compiler
+crashes on the pattern tried here; 32-bit multiplies are fine (`left * BC4_INDEX_DIM` and
+kin already compile) and 64-bit shifts are fine (`dict_order_shift` uses them).
+
+---
+
+## 27. Wide 4-byte `bs_refill` in the Metal shader: inliner flip, BC1 −6.9%
+
+**Idea:** (GPU decode-speed work, v2.1.11) mirror the CPU `le_refill` change in `bs_refill`:
+fetch 4 bytes per iteration through two aligned u32 loads + a funnel shift instead of up to 8
+byte loads, with the byte count of the byte-at-a-time loop preserved exactly.
+
+**Result (M2 Max, 1024×1024, `suite_gpu`):** BC1 12887 → 12002 MiB/s (**−6.9%**) while the
+BC4/BC5-only changes around it measured +41%. The mechanism is visible in the AIR call sites
+(`metal-objdump`): the original kernels call `decode_symbol` (bc1 ×6, bc45 ×4 + `decode_symbol8`
+×4) with `rice_decode`/`bs_refill` inlined inside it; the enlarged `bs_refill` flipped the
+frontend's inlining and the kernels ended up calling `rice_decode` (×6) and `bs_refill` (×9)
+as outlined functions — every hot-path symbol decode became a real call that forces the
+bit-reservoir state through memory (store before the call, reload after). Reverting `bs_refill`
+to the byte loop restored the original call shape exactly (verified in the AIR). Secondary
+strikes against it: no GPU measurement existed before shipping it (the CPU proxy showed +0.6%
+on BC1 only), and the funnel word needed a truncation fix during review to keep the
+"bits above `bits_available` are zero" invariant the `rice_decode` ctz relies on.
+
+**Kept:** nothing on the shader side — `bs_refill`, the `model_t` alignment padding + wide
+zero-fill, the `write_block` u64 store, the `color_ref_bits` closed form and the top-table tail
+zero-fill were all reverted; the BC1 kernel is now the original code. The BC4/BC5-only changes
+(vectorized dict-permutation shift, incremental payload packing, dict-hit direct word, flat
+closed form, BC45 u64 store) are kept. The CPU `le_refill` wide refill is kept: it is measured
+(+8% BC4/BC5, BC1 flat on the CPU benchmark) and the C inliner shows no equivalent flip.
+
+**Final state, measured on the M2 Max (3 runs):** BC1 12820 MiB/s (−0.5%, noise — recovered),
+BC4 5294 (+14.7%), BC5 3516 (+12.0%). So the BC45-only changes carry +12–15% of the +41% the
+full pass reached; the remaining ~23 points on BC4/BC5 were tied to the shared changes (mostly
+the wide refill — BC4/BC5 consume ~2x the bits per block of BC1, so refills are a larger share
+of their loop), and re-adding the refill alone flips the inliner shape again (verified: the
+single-variable variant reproduces the `rice_decode`/`bs_refill` outlined calls). Not adopted
+without a measurement proving BC1 pays for it; the AIR call shape of the shipped kernels is
+identical to the original.
+
+**Replicated on the M5 Pro (A/B, 100 runs each, same machine and session):** the shipped
+BC45-only kernel against the HEAD original — BC4 8645 → 9831 MiB/s (+13.7%), BC5 5054 → 6106
+(+20.8%); BC1 as control (kernel byte-identical in both versions) 15660 → 15822 (+1.0%, within
+noise), confirming the machine state was comparable between the two loops. Direction matches
+the M2 Max. The absolute values depend on the GPU state (per review, the README's recorded
+throughput numbers are not a trustworthy reference; these were measured with the LLM active).
+
+**always_inline follow-up, rejected:** the Metal frontend honors `__attribute__((always_inline))`
+(it ignores `[[force_inline]]` with a warning); forcing it on the six hot-path helpers fully
+inlines the decode path (AIR-verified: zero calls per symbol, better than the original's one
+`decode_symbol` call per symbol). Rejected in review on principle: inlining is the compiler's
+call to make, and a forced shape trades a measured risk (kernel size, register pressure) for an
+unmeasured one. Do not re-add.
+
+**Lesson:** in the Metal kernels, growing any shared helper can flip the frontend's inlining
+decisions for the whole hot path — check the AIR call sites (`metal -c` + `metal-objdump`)
+after touching helper sizes, and gate hot-path changes on a GPU measurement, not a CPU proxy.
+
+---
+
 ## Open thread (not a failed experiment, just a lead)
 
 The better-VQ-codebook lead is **resolved and closed**: exp. 13 measured the spatially-smooth
