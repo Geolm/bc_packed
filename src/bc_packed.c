@@ -402,7 +402,7 @@ static inline void rice_encode(le_stream *s, uint32_t value, uint8_t k, uint8_t 
 
     // remainder or rawbyte
     if (q == q_limit)
-        le_write_byte(s, value);
+        le_write_byte(s, (uint8_t)value);
     else if (k > 0) 
         le_write_bits(s, (uint8_t)r, k);
 }
@@ -437,7 +437,7 @@ static inline uint8_t rice_decode(le_stream *s, uint8_t k, uint8_t q_escape)
         return 0;
     }
 
-    uint32_t val = s->bit_reservoir;
+    uint32_t val = (uint32_t)s->bit_reservoir;
     
     s->bit_reservoir >>= total_bits;
     s->bits_available -= total_bits;
@@ -1955,10 +1955,10 @@ static bool bc4_init_models(bcp_context* ctx, const void* image, uint32_t width_
                     if (!(flat && ctx->bc4_index_mode[c]))
                     {
                         hashmap_entry* map = &ctx->hashmap[c * BC4_DICT_MAP_SIZE];
-                        uint32_t rank = bc4_dict_lookup(&dict[c], map, BC4_DICT_MAP_SIZE, b->indices);
+                        uint32_t dict_rank = bc4_dict_lookup(&dict[c], map, BC4_DICT_MAP_SIZE, b->indices);
 
-                        hist[c].dict[rank]++;
-                        bc4_dict_touch(&dict[c], map, BC4_DICT_MAP_SIZE, b->indices, rank);
+                        hist[c].dict[dict_rank]++;
+                        bc4_dict_touch(&dict[c], map, BC4_DICT_MAP_SIZE, b->indices, dict_rank);
                     }
 
                     for(uint32_t i=1; i<16; ++i)
@@ -2746,7 +2746,7 @@ static size_t bcp_compress_bc1_impl(bcp_context* ctx, const void* bc1_image, uin
 
                         // endpoint 0's green is uncontexted, endpoint 1's is contextual on the sign of endpoint 0's
                         uint8_t green_context = (j == 0) ? 0 : color_delta_context(first_green_delta);
-                        le_encode_symbol(&compressed_stream, &ctx->green_model[j][green_context], dgreen + COLOR_DELTA_OFFSET);
+                        le_encode_symbol(&compressed_stream, &ctx->green_model[j][green_context], (uint8_t)(dgreen + COLOR_DELTA_OFFSET));
 
                         if (j == 0)
                             first_green_delta = dgreen;
@@ -2758,8 +2758,8 @@ static size_t bcp_compress_bc1_impl(bcp_context* ctx, const void* bc1_image, uin
                         dred -= dgreen;
                         dblue -= dgreen;
 
-                        le_encode_symbol(&compressed_stream, &ctx->red_model[j][chroma_context], dred + COLOR_DELTA_OFFSET);
-                        le_encode_symbol(&compressed_stream, &ctx->blue_model[j][chroma_context], dblue + COLOR_DELTA_OFFSET);
+                        le_encode_symbol(&compressed_stream, &ctx->red_model[j][chroma_context], (uint8_t)(dred + COLOR_DELTA_OFFSET));
+                        le_encode_symbol(&compressed_stream, &ctx->blue_model[j][chroma_context], (uint8_t)(dblue + COLOR_DELTA_OFFSET));
                     }
                 }
 
@@ -2780,7 +2780,7 @@ static size_t bcp_compress_bc1_impl(bcp_context* ctx, const void* bc1_image, uin
                     if ((difference & 0x00FF0000) != 0) mask |= 4;
                     if ((difference & 0xFF000000) != 0) mask |= 8;
 
-                    le_encode_symbol(&compressed_stream, &ctx->mask_model, mask);
+                    le_encode_symbol(&compressed_stream, &ctx->mask_model, (uint8_t)mask);
 
                     for(uint32_t j=0; j<4; ++j)
                         if (mask & (1u << j))

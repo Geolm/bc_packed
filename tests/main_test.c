@@ -1,4 +1,7 @@
 
+// greatest.h builds test names with strncat; MSVC flags it as deprecated (C4996).
+#define _CRT_SECURE_NO_WARNINGS
+
 #include "greatest.h"
 #define STBI_ONLY_PNG
 #define STB_IMAGE_IMPLEMENTATION
@@ -39,6 +42,5 @@ int main(int argc, char **argv)
     RUN_SUITE(suite_gpu);
 #endif
     GREATEST_MAIN_END();
-    return EXIT_SUCCESS;
 }
 
