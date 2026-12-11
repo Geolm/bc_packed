@@ -20,6 +20,16 @@
     #define popcount(x) __builtin_popcount(x)
 #endif
 
+// keeps the cold paths of the decoder out of the inline budget of the hot symbol decode, and keeps
+// the register-resident reader helpers inlined so their state never round-trips memory
+#if defined(_MSC_VER)
+    #define BCP_NOINLINE __declspec(noinline)
+    #define BCP_FORCEINLINE __forceinline
+#else
+    #define BCP_NOINLINE __attribute__((noinline))
+    #define BCP_FORCEINLINE __attribute__((always_inline)) inline
+#endif
+
 
 //-----------------------------------------------------------------------------------------------------------------------------
 // ceil(log2(n)) for n in [1, 256] (0 for n <= 1): the bit width of a fixed-width code for n symbols
@@ -78,45 +88,50 @@ typedef struct le_stream
 
 typedef struct le_model
 {
-    uint8_t alphabet[LE_ALPHABET_SIZE];
-    uint8_t index[LE_ALPHABET_SIZE];
+    // k and q_escape lead the struct: the decode hot path reads them together with the head of
+    // the alphabet, one cache line for the small-symbol models
     uint8_t k;          // rice k-value
     uint8_t q_escape;
     uint16_t num_symbols;
+    uint8_t alphabet[LE_ALPHABET_SIZE];
+    uint8_t index[LE_ALPHABET_SIZE];
 } le_model;
+
+//-----------------------------------------------------------------------------------------------------------------------------
+// cold end-of-buffer refill: fewer than 8 bytes remain, byte at a time until the reservoir is full
+// enough or the buffer is spent
+BCP_NOINLINE static void le_refill_tail(le_stream* s)
+{
+    while (s->bits_available <= 56 && s->position < s->size)
+    {
+        s->bit_reservoir |= ((uint64_t)s->buffer[s->position]) << s->bits_available;
+        s->bits_available += 8;
+        s->position++;
+    }
+}
 
 //-----------------------------------------------------------------------------------------------------------------------------
 // pull bytes into the reservoir until it's full enough for any standard read. The byte sequence is
 // the one of a byte-at-a-time refill (same count, same order, same stop condition, so a corrupted
-// stream overruns identically), fetched 4 bytes at a time while at least 4 remain
+// stream overruns identically). Callers only refill below 32 bits, and one 8-byte top-up always
+// brings the reservoir past 57 bits, so the common path is a single load with no loop: take <= 8
+// bytes and bits_available + 8 * take <= 64 hold by construction, the loaded bytes past take shift
+// out of the reservoir and are simply not consumed
 static inline void le_refill(le_stream* s)
 {
-    while (s->bits_available <= 56 && s->position < s->size)
+    if (s->bits_available <= 56)
     {
-        // bytes the byte-at-a-time loop would add before bits_available exceeds 56, clamped to the buffer;
-        // bits_available + 8 * take <= 64 holds by the take formula, the reservoir never overflows
-        uint32_t take = ((uint32_t)(56 - s->bits_available) >> 3) + 1;
-        uint32_t have = (uint32_t)(s->size - s->position);
-        if (take > have)
-            take = have;
-
-        while (take >= 4)
+        if (s->size - s->position >= 8)
         {
-            uint32_t word;
+            uint32_t take = (64U - s->bits_available) >> 3;
+            uint64_t word;
             memcpy(&word, &s->buffer[s->position], sizeof(word));
-            s->bit_reservoir |= (uint64_t)word << s->bits_available;
-            s->bits_available += 32;
-            s->position += 4;
-            take -= 4;
+            s->bit_reservoir |= word << s->bits_available;
+            s->bits_available += take << 3;
+            s->position += take;
         }
-
-        while (take > 0)
-        {
-            s->bit_reservoir |= ((uint64_t)s->buffer[s->position]) << s->bits_available;
-            s->bits_available += 8;
-            s->position++;
-            take--;
-        }
+        else
+            le_refill_tail(s);
     }
 }
 
@@ -408,26 +423,31 @@ static inline void rice_encode(le_stream *s, uint32_t value, uint8_t k, uint8_t 
 }
 
 //-----------------------------------------------------------------------------------------------------------------------------
+// cold path of rice_decode: q reached q_escape, the rank follows as a raw byte behind the
+// q_escape-long unary prefix. Out of line to keep the hot symbol decode small enough to inline
+BCP_NOINLINE static uint8_t rice_decode_escape(le_stream *s, uint32_t q_limit)
+{
+    // bound the shift: a crafted q_escape could reach 64
+    if ((q_limit + 1) >= 64 || s->bits_available < (q_limit + 1))
+    {
+        s->status = LE_BUFFER_OVERRUN;
+        return 0;
+    }
+    s->bit_reservoir >>= (q_limit + 1);
+    s->bits_available -= (q_limit + 1);
+    return le_read_byte(s);
+}
+
+//-----------------------------------------------------------------------------------------------------------------------------
 static inline uint8_t rice_decode(le_stream *s, uint8_t k, uint8_t q_escape) 
 {
     if (s->bits_available < 32) 
         le_refill(s);
 
     uint32_t q = le_ctz64(~s->bit_reservoir | (1ULL << 63));
-    uint32_t q_limit = q_escape;
 
-    if (q >= q_limit)
-    {
-        // bound the shift: a crafted q_escape could reach 64
-        if ((q_limit + 1) >= 64 || s->bits_available < (q_limit + 1))
-        {
-            s->status = LE_BUFFER_OVERRUN;
-            return 0;
-        }
-        s->bit_reservoir >>= (q_limit + 1);
-        s->bits_available -= (q_limit + 1);
-        return le_read_byte(s);
-    }
+    if (q >= q_escape)
+        return rice_decode_escape(s, q_escape);
 
     uint32_t total_bits = q + 1 + k;
     // bound the shift: a crafted q / k pair could reach 64
@@ -489,6 +509,128 @@ static inline uint32_t le_symbol_cost(const le_model* model, uint8_t value)
         return model->q_escape + 1 + 8;
 
     return q + 1 + model->k;
+}
+
+
+//-----------------------------------------------------------------------------------------------------------------------------
+// Register-resident bit reader for the decode hot paths. The generic le_stream reader lives in
+// memory, so every symbol decoded through it round-trips the reader state; a kernel that decodes a
+// whole block with the state hoisted into locals never touches memory between symbols. The read
+// semantics mirror the le_stream path exactly (same byte sequence, same stop conditions): the fast
+// path consumes a symbol only when it is complete, everything else (raw mode, escape, overrun)
+// falls back to the generic decode on the synced stream, and the kernel syncs its state back once
+// per block. The helpers below take the reader by pointer and must stay inlined for the compiler
+// to keep its fields in registers: their addresses never reach an outlined function.
+typedef struct le_reader
+{
+    const uint8_t* buffer;
+    size_t size;
+    size_t position;
+    uint64_t reservoir;
+    uint32_t bits;
+} le_reader;
+
+//-----------------------------------------------------------------------------------------------------------------------------
+// Mirrors le_refill: one 8-byte top-up always suffices (callers refill below 32 bits, and a single
+// top-up brings the reservoir past 57 bits), the sub-8-byte tail is an inline loop so no call ever
+// sees the reader's address
+BCP_FORCEINLINE static void le_reader_refill(le_reader* r)
+{
+    if (r->bits <= 56)
+    {
+        if (r->size - r->position >= 8)
+        {
+            uint32_t take = (64U - r->bits) >> 3;
+            uint64_t word;
+            memcpy(&word, &r->buffer[r->position], sizeof(word));
+            r->reservoir |= word << r->bits;
+            r->bits += take << 3;
+            r->position += take;
+        }
+        else
+        {
+            while (r->bits <= 56 && r->position < r->size)
+            {
+                r->reservoir |= ((uint64_t)r->buffer[r->position]) << r->bits;
+                r->bits += 8;
+                r->position++;
+            }
+        }
+    }
+}
+
+//-----------------------------------------------------------------------------------------------------------------------------
+// Fast path of the reader decode: one symbol, nothing consumed unless it completes. [packed] is
+// the model's k | q_escape << 8 lane from the per-strip pack, [alphabet] the model's rank table.
+// Raw mode mirrors le_read_bits (refill only below the field width); Rice mode mirrors rice_decode
+BCP_FORCEINLINE static bool le_reader_decode_fast(le_reader* r, uint32_t packed, uint8_t* symbol, const uint8_t* alphabet)
+{
+    uint32_t k = packed & 0xff;
+
+    if (k & LE_K_RAW)
+    {
+        uint32_t width = k & 0x7f;
+
+        if (r->bits < width)
+        {
+            le_reader_refill(r);
+            if (r->bits < width)
+                return false;
+        }
+
+        *symbol = alphabet[(uint8_t)(r->reservoir & ((1U << width) - 1))];
+        r->reservoir >>= width;
+        r->bits -= width;
+        return true;
+    }
+
+    if (r->bits < 32)
+        le_reader_refill(r);
+
+    uint32_t q = le_ctz64(~r->reservoir | (1ULL << 63));
+    uint32_t q_escape = (packed >> 8) & 0xff;
+
+    uint32_t total_bits = q + 1 + k;
+    // the shift bound keeps the rice remainder read defined; a larger q falls back to the generic decode
+    if ((q >= q_escape) || (total_bits >= 64) || ((q + 1) >= 32) || (r->bits < total_bits))
+        return false;
+
+    uint32_t val = (uint32_t)r->reservoir;
+
+    r->reservoir >>= total_bits;
+    r->bits -= total_bits;
+
+    uint32_t remainder = (val >> (q + 1)) & ((1U << k) - 1);
+    *symbol = alphabet[(uint8_t)((q << k) | remainder)];
+    return true;
+}
+
+//-----------------------------------------------------------------------------------------------------------------------------
+// Decodes one symbol through the reader from its packed k/q_escape lane, falling back to the
+// generic stream decode for escapes and overruns: sync into the stream, decode, reload. The
+// fallback consumes nothing on entry, so the generic decode sees exactly the state the fast path
+// saw. [kq] holds the model's lane at bit [lane]*16
+BCP_FORCEINLINE static uint8_t le_reader_decode_symbol(le_stream* s, le_reader* r, le_model* model, uint64_t kq, uint32_t lane)
+{
+    uint32_t packed = (uint32_t)(kq >> (lane << 4));
+    uint8_t symbol;
+
+    if (!le_reader_decode_fast(r, packed, &symbol, model->alphabet))
+    {
+        s->position = r->position;
+        s->bit_reservoir = r->reservoir;
+        s->bits_available = r->bits;
+
+        symbol = le_decode_symbol(s, model);
+
+        r->buffer = s->buffer;
+        r->size = s->size;
+        r->position = s->position;
+        r->reservoir = s->bit_reservoir;
+        r->bits = s->bits_available;
+    }
+
+    return symbol;
 }
 
 
@@ -1579,6 +1721,45 @@ static inline uint8_t bc4_index_context(uint8_t left, uint8_t top)
 }
 
 //-----------------------------------------------------------------------------------------------------------------------------
+// Compact decode tables for the index payload kernel: the per-symbol model loads of the generic
+// decode sit on the context dependency chain, so the small per-context fields are pre-packed into
+// registers at row start (kq: one 8-bit lane per left context, k in one word and q_escape in the
+// other) and the first 8 alphabet entries of each context into a byte-addressable table
+typedef struct bc4_index_tables
+{
+    uint64_t kq[8][2];    // [top]: lanes of k and of q_escape for left 0..7, lane left at bit left*8
+    uint64_t alph[64];    // [(left<<3)|top]: alphabet entries 0..7 of the context's model
+} bc4_index_tables;
+
+//-----------------------------------------------------------------------------------------------------------------------------
+// Builds the compact index tables; false when a context's model has more than 8 symbols, which
+// the 8-byte alphabet entries cannot serve and only crafted streams produce
+static bool bc4_build_index_tables(const le_model* index_models, bc4_index_tables* tables)
+{
+    for(uint32_t top=0; top<8; ++top)
+    {
+        uint64_t kq = 0, qq = 0;
+
+        for(uint32_t left=0; left<8; ++left)
+        {
+            const le_model* m = &index_models[bc4_index_context(left, top)];
+
+            if (m->num_symbols > 8)
+                return false;
+
+            kq |= (uint64_t)m->k << (left*8);
+            qq |= (uint64_t)m->q_escape << (left*8);
+            memcpy(&tables->alph[bc4_index_context(left, top)], m->alphabet, 8);
+        }
+
+        tables->kq[top][0] = kq;
+        tables->kq[top][1] = qq;
+    }
+
+    return true;
+}
+
+//-----------------------------------------------------------------------------------------------------------------------------
 // Endpoint prediction of the current block from the strip chain state: the first row of a strip
 // is predicted from the chain-previous block (the seed for the strip's first block), a row start
 // from the top block only, and every other block from the 2D predictor previous + top - top_previous
@@ -2120,9 +2301,139 @@ static inline void bc4_encode_index_payload(le_stream* s, le_model* first_index,
 }
 
 //-----------------------------------------------------------------------------------------------------------------------------
-// Mirror of bc4_encode_index_payload on decode
-static inline void bc4_decode_index_payload(le_stream* s, le_model* first_index, le_model* index_models, uint8_t* idx)
+// Writes the low 6 bytes of a packed 48-bit index word into a block
+static inline void bc4_store_indices(bc4_block* b, uint64_t word)
 {
+    for(uint32_t j=0; j<6; ++j)
+        b->indices[j] = (uint8_t)(word >> (8*j));
+}
+
+//-----------------------------------------------------------------------------------------------------------------------------
+// Decodes one index symbol through the compact tables. k and q_escape come from the row-start
+// register pack, the alphabet from the 8-byte context table, so only the alphabet load stays on
+// the context dependency chain. Raw-mode and Rice-mode symbols share one branchless path: the
+// mode select, the consumed bit count and the rank all come from the packed model fields, and
+// the refill threshold mirrors the generic decode per mode (rice below 32 bits, raw below the
+// field width). Ranks above 7 map to the zero-padded alphabet tail of an eligible model (at most
+// 8 symbols), truncated to uint8 exactly like the generic decode; escapes and overruns fall back
+// to the generic decode on the synced stream, which consumes exactly the bits the fast path saw
+BCP_FORCEINLINE static uint8_t bc4_table_decode(le_stream* s, le_reader* r, const uint64_t* alph, le_model* index_models, uint64_t kpack, uint64_t qpack, uint8_t left7, uint8_t top)
+{
+    uint32_t lane = (uint32_t)left7 << 3;
+    uint32_t k = (uint32_t)(kpack >> lane) & 0xff;
+    uint32_t width = k & 0x7f;
+    uint32_t is_raw = (k >> 7) & 1;
+    uint32_t q_escape = (uint32_t)(qpack >> lane) & 0xff;
+    uint8_t ctx = (uint8_t)((left7 << 3) | top);
+
+    uint32_t refill_at = is_raw ? width : 32;
+
+    if (r->bits < refill_at)
+        le_reader_refill(r);
+
+    uint32_t q = le_ctz64(~r->reservoir | (1ULL << 63));
+    uint32_t total_rice = q + 1 + width;
+    uint32_t total = is_raw ? width : total_rice;
+
+    // the shift bound keeps the rice remainder read defined; a larger q falls back to the generic decode
+    uint32_t ok = (r->bits >= total) & (is_raw | ((uint32_t)((q < q_escape) && ((q + 1) < 32))));
+
+    if (!ok)
+    {
+        s->position = r->position;
+        s->bit_reservoir = r->reservoir;
+        s->bits_available = r->bits;
+
+        uint8_t symbol = le_decode_symbol(s, &index_models[ctx]);
+
+        r->position = s->position;
+        r->reservoir = s->bit_reservoir;
+        r->bits = s->bits_available;
+
+        return symbol;
+    }
+
+    uint32_t val = (uint32_t)r->reservoir;
+    uint32_t mask = (1U << width) - 1;
+
+    r->reservoir >>= total;
+    r->bits -= total;
+
+    uint32_t rank = is_raw ? (val & mask) : ((q << width) | ((val >> (q + 1)) & mask));
+    uint8_t rank8 = (uint8_t)rank;
+
+    // the masked shift keeps the table extract defined for a crafted rank above 7
+    return (uint8_t)((rank8 < 8) ? (alph[ctx] >> ((rank8 & 7) << 3)) : 0);
+}
+
+//-----------------------------------------------------------------------------------------------------------------------------
+// Decodes the 16 context-dependent index symbols of one BC4 block and returns the packed 48-bit
+// index word. This is the BC4 decode hot path, so it is a kernel: the bit reader state lives in
+// registers across the whole block, the model fields come from the compact tables instead of
+// per-symbol memory loads, the symbols are decoded in row groups with the previous row's symbols
+// held in registers as the top context, and the word is packed as the symbols arrive. Mirrors
+// bc4_encode_index_payload
+BCP_NOINLINE static uint64_t bc4_decode_index_payload_tables(le_stream* s, const bc4_index_tables* tables, le_model* first_index, le_model* index_models)
+{
+    // the first index keeps its own model and decodes through the generic path before the reader
+    // starts: keeping it out of the kernel leaves the reader helpers' inline budget for the
+    // 15 chained symbols
+    uint8_t first = le_decode_symbol(s, first_index) & 7;
+
+    le_reader r;
+    r.buffer = s->buffer;
+    r.size = s->size;
+    r.position = s->position;
+    r.reservoir = s->bit_reservoir;
+    r.bits = s->bits_available;
+
+    const uint64_t* alph = tables->alph;
+
+    uint64_t kq0 = tables->kq[0][0], qq0 = tables->kq[0][1];
+
+    // row 0: the three symbols after the first index chain left from it, top = 0
+    uint8_t s1 = (uint8_t)((first ^ bc4_table_decode(s, &r, alph, index_models, kq0, qq0, first, 0)) & 7);
+    uint8_t s2 = (uint8_t)((s1 ^ bc4_table_decode(s, &r, alph, index_models, kq0, qq0, s1, 0)) & 7);
+    uint8_t s3 = (uint8_t)((s2 ^ bc4_table_decode(s, &r, alph, index_models, kq0, qq0, s2, 0)) & 7);
+
+    uint64_t word = (uint64_t)first | ((uint64_t)s1 << 3) | ((uint64_t)s2 << 6) | ((uint64_t)s3 << 9);
+
+    // rows 1..3: the first symbol of a row has no left neighbor and takes the top context from the
+    // previous row, then the chain flows left. The kq packs of the row load up front: their tops
+    // are known from the previous row, so the loads stay off the symbol dependency chain
+    uint8_t t0 = first, t1 = s1, t2 = s2, t3 = s3;
+    for(uint32_t row=0; row<3; ++row)
+    {
+        uint64_t kq_a = tables->kq[t0][0], qq_a = tables->kq[t0][1];
+        uint64_t kq_b = tables->kq[t1][0], qq_b = tables->kq[t1][1];
+        uint64_t kq_c = tables->kq[t2][0], qq_c = tables->kq[t2][1];
+        uint64_t kq_d = tables->kq[t3][0], qq_d = tables->kq[t3][1];
+
+        uint8_t n0 = (uint8_t)((t0 ^ bc4_table_decode(s, &r, alph, index_models, kq_a, qq_a, 0, t0)) & 7);
+        uint8_t n1 = (uint8_t)((n0 ^ bc4_table_decode(s, &r, alph, index_models, kq_b, qq_b, n0, t1)) & 7);
+        uint8_t n2 = (uint8_t)((n1 ^ bc4_table_decode(s, &r, alph, index_models, kq_c, qq_c, n1, t2)) & 7);
+        uint8_t n3 = (uint8_t)((n2 ^ bc4_table_decode(s, &r, alph, index_models, kq_d, qq_d, n2, t3)) & 7);
+
+        uint32_t bit = 12 + 12 * row;
+        word |= ((uint64_t)n0 << bit) | ((uint64_t)n1 << (bit + 3)) | ((uint64_t)n2 << (bit + 6)) | ((uint64_t)n3 << (bit + 9));
+
+        t0 = n0; t1 = n1; t2 = n2; t3 = n3;
+    }
+
+    s->position = r.position;
+    s->bit_reservoir = r.reservoir;
+    s->bits_available = r.bits;
+
+    return word;
+}
+
+//-----------------------------------------------------------------------------------------------------------------------------
+// Cold fallback for strips whose index models the compact tables cannot serve (crafted streams):
+// the original per-symbol generic decode
+BCP_NOINLINE static uint64_t bc4_decode_index_payload_generic(le_stream* s, le_model* first_index, le_model* index_models)
+{
+    uint8_t idx[16];
+
     idx[0] = (uint8_t)le_decode_symbol(s, first_index);
 
     for(uint32_t i=1; i<16; ++i)
@@ -2133,6 +2444,13 @@ static inline void bc4_decode_index_payload(le_stream* s, le_model* first_index,
 
         idx[i] = (uint8_t)(p ^ le_decode_symbol(s, &index_models[bc4_index_context(left, top)]));
     }
+
+    uint64_t word = 0;
+
+    for(uint32_t i=0; i<16; ++i)
+        word |= ((uint64_t)idx[i] & 7) << (3*i);
+
+    return word;
 }
 
 //-----------------------------------------------------------------------------------------------------------------------------
@@ -2403,6 +2721,13 @@ static bool bcp_decompress_bc45(bcp_context* ctx, const void* input, size_t inpu
                 return false;
     }
 
+    // compact index tables for the payload kernel, per channel
+    bc4_index_tables tables[BCP_MAX_CHANNELS];
+    bool index_tables_ok[BCP_MAX_CHANNELS];
+
+    for(uint32_t c=0; c<num_channels; ++c)
+        index_tables_ok[c] = bc4_build_index_tables(&ctx->bc4_index_model[c][0], &tables[c]);
+
     if (stream.pos + 2 * num_channels > stream.length)
         return false;
 
@@ -2465,9 +2790,10 @@ static bool bcp_decompress_bc45(bcp_context* ctx, const void* input, size_t inpu
 
     // the MTF list and the index-word dictionary are cleared per tile, one thread decodes one
     // tile so this is the whole state; the decoder keeps no lookup map (the rank names the
-    // list position directly)
-    mtf_list mtf[BCP_MAX_CHANNELS];
-    bc4_dict dict[BCP_MAX_CHANNELS];
+    // list position directly). The entries are zero-initialized so a crafted stream that
+    // ranks into an empty list decodes deterministically instead of reading stack garbage
+    mtf_list mtf[BCP_MAX_CHANNELS] = { 0 };
+    bc4_dict dict[BCP_MAX_CHANNELS] = { 0 };
     uint8_t dict_enable[BCP_MAX_CHANNELS];
     for(uint32_t c=0; c<num_channels; ++c)
     {
@@ -2550,16 +2876,22 @@ static bool bcp_decompress_bc45(bcp_context* ctx, const void* input, size_t inpu
                     else
                     {
                         // escape: the full payload, the word goes to the front of the list
-                        bc4_decode_index_payload(&compressed_stream, &ctx->bc4_first_index_model[c], &ctx->bc4_index_model[c][0], idx);
-                        bc4_pack_indices(idx, b);
+                        uint64_t word = index_tables_ok[c]
+                            ? bc4_decode_index_payload_tables(&compressed_stream, &tables[c], &ctx->bc4_first_index_model[c], &ctx->bc4_index_model[c][0])
+                            : bc4_decode_index_payload_generic(&compressed_stream, &ctx->bc4_first_index_model[c], &ctx->bc4_index_model[c][0]);
+
+                        bc4_store_indices(b, word);
                     }
 
                     bc4_dict_touch(&dict[c], NULL, 0, b->indices, rank);
                 }
                 else
                 {
-                    bc4_decode_index_payload(&compressed_stream, &ctx->bc4_first_index_model[c], &ctx->bc4_index_model[c][0], idx);
-                    bc4_pack_indices(idx, b);
+                    uint64_t word = index_tables_ok[c]
+                        ? bc4_decode_index_payload_tables(&compressed_stream, &tables[c], &ctx->bc4_first_index_model[c], &ctx->bc4_index_model[c][0])
+                        : bc4_decode_index_payload_generic(&compressed_stream, &ctx->bc4_first_index_model[c], &ctx->bc4_index_model[c][0]);
+
+                    bc4_store_indices(b, word);
                 }
 
                 if (!first_row)
@@ -2817,6 +3149,102 @@ size_t bcp_compress_bc1(bcp_context* ctx, const void* bc1_image, uint32_t width,
 }
 
 //-----------------------------------------------------------------------------------------------------------------------------
+// Per-strip pack of the k | q_escape << 8 lanes of every model the BC1 block kernel decodes
+// with: the kernel extracts them from registers instead of loading the model structs on the
+// context dependency chain. fixed: reference, mask, difference and the uncontexted green, lanes
+// 0..3; color[0..4]: the endpoint 1 green and the red/blue of both endpoints, three context
+// lanes each
+typedef struct bc1_decode_packs
+{
+    uint64_t fixed;
+    uint64_t color[5];
+} bc1_decode_packs;
+
+static inline uint64_t bc1_pack_kq(const le_model* model)
+{
+    return (uint64_t)model->k | ((uint64_t)model->q_escape << 8);
+}
+
+//-----------------------------------------------------------------------------------------------------------------------------
+// Decodes one BC1 block: the two endpoint colors (or the dictionary-match pair handed in by the
+// caller) and the index payload. This is the BC1 decode hot path, so it is a kernel: the bit
+// reader state lives in registers across the whole block, the model fields come from the packed
+// lanes instead of per-symbol loads, and every symbol decodes through the inlined reader fast
+// path instead of an outlined le_decode_symbol call. Mirrors bcp_compress_bc1_impl's writer
+BCP_NOINLINE static void bc1_decode_block(le_stream* s, bcp_context* ctx, const bc1_decode_packs* packs, uint8_t match, uint32_t match_pair, const bc1_block* color_reference, bc1_block* current)
+{
+    le_reader r;
+    r.buffer = s->buffer;
+    r.size = s->size;
+    r.position = s->position;
+    r.reservoir = s->bit_reservoir;
+    r.bits = s->bits_available;
+
+    if (match)
+    {
+        unpack_color_pair(match_pair, &current->color[0], &current->color[1]);
+    }
+    else
+    {
+        int first_green_delta = 0;
+        for(uint32_t j=0; j<2; ++j)
+        {
+            uint8_t reference_red, reference_green, reference_blue;
+            bc1_extract_565(color_reference->color[j], &reference_red, &reference_green, &reference_blue);
+
+            // endpoint 0's green is uncontexted, endpoint 1's is contextual on the sign of endpoint 0's
+            uint8_t green_context = (j == 0) ? 0 : color_delta_context(first_green_delta);
+            uint8_t green_symbol = (j == 0)
+                ? le_reader_decode_symbol(s, &r, &ctx->green_model[0][0], packs->fixed, 3)
+                : le_reader_decode_symbol(s, &r, &ctx->green_model[1][green_context], packs->color[0], green_context);
+
+            // red and blue delta are based on green delta
+            int dgreen_orig = (int)green_symbol - COLOR_DELTA_OFFSET;
+            if (j == 0)
+                first_green_delta = dgreen_orig;
+            uint8_t chroma_context = color_delta_context(dgreen_orig);
+
+            uint8_t delta_red = le_reader_decode_symbol(s, &r, &ctx->red_model[j][chroma_context], (j == 0) ? packs->color[1] : packs->color[3], chroma_context);
+            uint8_t delta_blue = le_reader_decode_symbol(s, &r, &ctx->blue_model[j][chroma_context], (j == 0) ? packs->color[2] : packs->color[4], chroma_context);
+
+            int current_green_value = reference_green + dgreen_orig;
+            int dgreen_halved = dgreen_orig / 2;
+
+            int dred_orig = ((int)delta_red - COLOR_DELTA_OFFSET) + dgreen_halved;
+            int dblue_orig = ((int)delta_blue - COLOR_DELTA_OFFSET) + dgreen_halved;
+
+            int current_red_value = reference_red + dred_orig;
+            int current_blue_value = reference_blue + dblue_orig;
+
+            current->color[j] = bc1_pack_565((uint8_t)current_red_value, (uint8_t)current_green_value, (uint8_t)current_blue_value);
+        }
+    }
+
+    // a flat block (identical endpoints, reconstructed exactly like the encoder sees the source) in
+    // mode 1 stores no index payload: the header value is expanded to all 16 indices; otherwise
+    // the full reference + mask + differences
+    const bool flat = (current->color[0] == current->color[1]);
+    if (flat && ctx->bc1_index_mode)
+        current->indices = (uint32_t)ctx->bc1_index_value * 0x55555555u;
+    else
+    {
+        uint32_t reference = le_reader_decode_symbol(s, &r, &ctx->table_reference_model, packs->fixed, 0);
+        uint32_t mask = le_reader_decode_symbol(s, &r, &ctx->mask_model, packs->fixed, 1);
+
+        uint32_t difference=0;
+        for(uint32_t j=0; j<4; ++j)
+            if (mask & (1 << j))
+                difference = difference | ((uint32_t)le_reader_decode_symbol(s, &r, &ctx->table_difference_model, packs->fixed, 2) << (j*8));
+
+        current->indices =  difference ^ ctx->top_table[reference];
+    }
+
+    s->position = r.position;
+    s->bit_reservoir = r.reservoir;
+    s->bits_available = r.bits;
+}
+
+//-----------------------------------------------------------------------------------------------------------------------------
 // [block_stride] is the distance between blocks in units of bc1_block: 1 for a plain BC1 grid,
 // 2 for the color half of a BC3 grid (see bcp_decompress_bc3)
 static bool bcp_decompress_bc1_impl(bcp_context* ctx, const void* input, size_t input_length, uint32_t width, uint32_t height, uint32_t num_strips, void* output, uint32_t strip_index, uint32_t block_stride)
@@ -2843,6 +3271,28 @@ static bool bcp_decompress_bc1_impl(bcp_context* ctx, const void* input, size_t 
     if (!load_static_model(&ctx->table_reference_model, &stream)) return false;
     if (!load_static_model(&ctx->mask_model, &stream)) return false;
     if (!load_static_model(&ctx->table_difference_model, &stream)) return false;
+
+    bc1_decode_packs packs;
+    packs.fixed = bc1_pack_kq(&ctx->table_reference_model)
+                | (bc1_pack_kq(&ctx->mask_model) << 16)
+                | (bc1_pack_kq(&ctx->table_difference_model) << 32)
+                | (bc1_pack_kq(&ctx->green_model[0][0]) << 48);
+
+    packs.color[0] = bc1_pack_kq(&ctx->green_model[1][0])
+                   | (bc1_pack_kq(&ctx->green_model[1][1]) << 16)
+                   | (bc1_pack_kq(&ctx->green_model[1][2]) << 32);
+    packs.color[1] = bc1_pack_kq(&ctx->red_model[0][0])
+                   | (bc1_pack_kq(&ctx->red_model[0][1]) << 16)
+                   | (bc1_pack_kq(&ctx->red_model[0][2]) << 32);
+    packs.color[2] = bc1_pack_kq(&ctx->blue_model[0][0])
+                   | (bc1_pack_kq(&ctx->blue_model[0][1]) << 16)
+                   | (bc1_pack_kq(&ctx->blue_model[0][2]) << 32);
+    packs.color[3] = bc1_pack_kq(&ctx->red_model[1][0])
+                   | (bc1_pack_kq(&ctx->red_model[1][1]) << 16)
+                   | (bc1_pack_kq(&ctx->red_model[1][2]) << 32);
+    packs.color[4] = bc1_pack_kq(&ctx->blue_model[1][0])
+                   | (bc1_pack_kq(&ctx->blue_model[1][1]) << 16)
+                   | (bc1_pack_kq(&ctx->blue_model[1][2]) << 32);
 
     // top-table
     if (stream.pos >= stream.length)
@@ -2931,70 +3381,20 @@ static bool bcp_decompress_bc1_impl(bcp_context* ctx, const void* input, size_t 
             // (copy the two endpoint colors of the referenced block, skipping the six delta symbols)
             // or the six deltas; a disabled strip writes the six deltas directly, no flag
             uint8_t match = dict_enabled ? le_read_bits(&compressed_stream, 1) : 0;
+            uint32_t match_pair = 0;
             if (match)
             {
                 uint8_t ref = le_read_bits(&compressed_stream, color_ref_bits(position));
-                uint32_t pair = dict.entry[(position - ref - 1) & COLOR_DICT_MASK];
-                unpack_color_pair(pair, &current->color[0], &current->color[1]);
+                match_pair = dict.entry[(position - ref - 1) & COLOR_DICT_MASK];
             }
-            else
-            {
-                // first scanline of a tile is always predicted from the seed via the zigzag-previous chain,
-                // after that a top-flagged tile is predicted from the row above, same zigzag position
-                const bc1_block* color_reference = &previous;
-                if (use_top && y > tb.y0)
-                    color_reference = (const bc1_block*) output + ((y - 1) * width_blocks + zigzag_x) * block_stride;
 
-                int first_green_delta = 0;
-                for(uint32_t j=0; j<2; ++j)
-                {
-                    uint8_t reference_red, reference_green, reference_blue;
-                    bc1_extract_565(color_reference->color[j], &reference_red, &reference_green, &reference_blue);
+            // first scanline of a tile is always predicted from the seed via the zigzag-previous chain,
+            // after that a top-flagged tile is predicted from the row above, same zigzag position
+            const bc1_block* color_reference = &previous;
+            if (use_top && y > tb.y0)
+                color_reference = (const bc1_block*) output + ((y - 1) * width_blocks + zigzag_x) * block_stride;
 
-                    // endpoint 0's green is uncontexted, endpoint 1's is contextual on the sign of endpoint 0's
-                    uint8_t green_context = (j == 0) ? 0 : color_delta_context(first_green_delta);
-                    uint8_t green_symbol = le_decode_symbol(&compressed_stream, &ctx->green_model[j][green_context]);
-
-                    // red and blue delta are based on green delta
-                    int dgreen_orig = (int)green_symbol - COLOR_DELTA_OFFSET;
-                    if (j == 0)
-                        first_green_delta = dgreen_orig;
-                    uint8_t chroma_context = color_delta_context(dgreen_orig);
-
-                    uint8_t delta_red = le_decode_symbol(&compressed_stream, &ctx->red_model[j][chroma_context]);
-                    uint8_t delta_blue = le_decode_symbol(&compressed_stream, &ctx->blue_model[j][chroma_context]);
-
-                    int current_green_value = reference_green + dgreen_orig;
-                    int dgreen_halved = dgreen_orig / 2;
-
-                    int dred_orig = ((int)delta_red - COLOR_DELTA_OFFSET) + dgreen_halved;
-                    int dblue_orig = ((int)delta_blue - COLOR_DELTA_OFFSET) + dgreen_halved;
-
-                    int current_red_value = reference_red + dred_orig;
-                    int current_blue_value = reference_blue + dblue_orig;
-
-                    current->color[j] = bc1_pack_565((uint8_t)current_red_value, (uint8_t)current_green_value, (uint8_t)current_blue_value);
-                }
-            }
-            
-            // a flat block (identical endpoints, reconstructed exactly like the encoder sees the source) in
-            // mode 1 stores no index payload: the header value is expanded to all 16 indices; otherwise
-            // the full reference + mask + differences
-            const bool flat = (current->color[0] == current->color[1]);
-            if (flat && ctx->bc1_index_mode)
-                current->indices = (uint32_t)ctx->bc1_index_value * 0x55555555u;
-            else
-            {
-                uint32_t reference = le_decode_symbol(&compressed_stream, &ctx->table_reference_model);
-                uint32_t mask = le_decode_symbol(&compressed_stream, &ctx->mask_model);
-
-                uint32_t difference=0;
-                for(uint32_t j=0; j<4; ++j)
-                    if (mask & (1 << j))
-                        difference = difference | ((uint32_t)le_decode_symbol(&compressed_stream, &ctx->table_difference_model) << (j*8));
-
-                current->indices =  difference ^ ctx->top_table[reference];
-            }
+            bc1_decode_block(&compressed_stream, ctx, &packs, match, match_pair, color_reference, current);
 
             dict.entry[position & COLOR_DICT_MASK] = color_pair(current);
             previous = *current;

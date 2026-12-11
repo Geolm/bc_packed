@@ -44,6 +44,7 @@
 #define BENCH_IMAGE_WIDTH          (1024)
 #define BENCH_IMAGE_HEIGHT         (1024)
 #define BENCH_DECOMPRESS_RUNS      (1000)
+#define BENCH_ST_RUNS              (200)
 
 
 //----------------------------------------------------------------------------------------------------------------------------
@@ -189,6 +190,49 @@ static greatest_test_res bench_decompress(const char* name,
 
 
 //----------------------------------------------------------------------------------------------------------------------------
+// Single-threaded decompression rate: decodes every strip sequentially with one context, tracking
+// the per-core decode rate without scheduler noise. Informational only, like the parallel bench.
+//----------------------------------------------------------------------------------------------------------------------------
+static greatest_test_res bench_decompress_single_threaded(const char* name,
+                                                          const uint8_t* original, size_t image_size,
+                                                          const uint8_t* compressed, size_t compressed_size,
+                                                          uint32_t width, uint32_t height, uint32_t num_strips,
+                                                          bench_decompress_fn decompress_fn)
+{
+    bcp_context* ctx = bcp_init(NULL);
+    ASSERT(ctx != NULL);
+
+    uint8_t* decompressed = malloc(image_size);
+    ASSERT(decompressed != NULL);
+
+    bool all_ok = true;
+    stm_setup();
+    const uint64_t start = stm_now();
+    for (int run = 0; run < BENCH_ST_RUNS; ++run)
+    {
+        for (uint32_t strip = 0; strip < num_strips; ++strip)
+            all_ok &= decompress_fn(ctx, compressed, compressed_size, width, height, num_strips, decompressed, strip);
+    }
+    const double seconds = stm_sec(stm_now() - start);
+
+    ASSERT(all_ok);
+    for (size_t i = 0; i < image_size; ++i)
+        ASSERT_EQ(original[i], decompressed[i]);
+
+    const double megabytes = (double)(image_size * BENCH_ST_RUNS) / (1024.0 * 1024.0);
+    const double mb_per_sec = seconds > 0.0 ? megabytes / seconds : 0.0;
+    printf("\n==> benchmark %s %ux%u : 1 thread, %u KiB image (%u bytes compressed), %d decompress runs in %.3f s, %.1f MiB/s\n\n",
+           name, width, height, (unsigned)(image_size/1024),
+           (unsigned)compressed_size, BENCH_ST_RUNS, seconds, mb_per_sec);
+
+    free(decompressed);
+    bcp_terminate(ctx);
+
+    PASS();
+}
+
+
+//----------------------------------------------------------------------------------------------------------------------------
 // compresses ground.png to bc1 once (unmeasured), then measures its decompression rate with
 // the shared strip task (see bench_decompress).
 //----------------------------------------------------------------------------------------------------------------------------
@@ -232,6 +276,10 @@ TEST benchmark_ground_decompression(void)
 
     greatest_test_res res = bench_decompress(BENCH_IMAGE_PATH, original_bc1, image_size, compressed, compressed_size,
                                              bench_width, bench_height, num_strips, bcp_decompress_bc1);
+
+    if (bench_decompress_single_threaded(BENCH_IMAGE_PATH, original_bc1, image_size, compressed, compressed_size,
+                                         bench_width, bench_height, num_strips, bcp_decompress_bc1) != GREATEST_TEST_RES_PASS)
+        res = GREATEST_TEST_RES_FAIL;
 
     // teardown
     free(compressed);
@@ -294,6 +342,10 @@ TEST benchmark_bc5_redbrick_decompression(void)
     greatest_test_res res = bench_decompress(BENCH_BC5_IMAGE_PATH, original_bc5, image_size, compressed, compressed_size,
                                              bench_width, bench_height, num_strips, bcp_decompress_bc5);
 
+    if (bench_decompress_single_threaded(BENCH_BC5_IMAGE_PATH, original_bc5, image_size, compressed, compressed_size,
+                                         bench_width, bench_height, num_strips, bcp_decompress_bc5) != GREATEST_TEST_RES_PASS)
+        res = GREATEST_TEST_RES_FAIL;
+
     // teardown
     free(compressed);
     bcp_terminate(compress_ctx);
@@ -353,6 +405,10 @@ TEST benchmark_bc4_redbrick_decompression(void)
 
     greatest_test_res res = bench_decompress(BENCH_BC4_IMAGE_PATH, original_bc4, image_size, compressed, compressed_size,
                                              bench_width, bench_height, num_strips, bcp_decompress_bc4);
+
+    if (bench_decompress_single_threaded(BENCH_BC4_IMAGE_PATH, original_bc4, image_size, compressed, compressed_size,
+                                         bench_width, bench_height, num_strips, bcp_decompress_bc4) != GREATEST_TEST_RES_PASS)
+        res = GREATEST_TEST_RES_FAIL;
 
     // teardown
     free(compressed);
