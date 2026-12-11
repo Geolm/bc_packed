@@ -1533,7 +1533,8 @@ static inline uint8_t delta_decode_wrap(uint8_t prev, uint8_t delta)
 // the missing neighbor defaulting to 0
 static inline uint8_t bc4_index_context(uint8_t left, uint8_t top)
 {
-    return (uint8_t)(left * BC4_INDEX_DIM + top);
+    // the mask keeps a crafted stream alphabet (values above 7) inside the 64-entry model row
+    return (uint8_t)((left & 7) * BC4_INDEX_DIM + (top & 7));
 }
 
 //-----------------------------------------------------------------------------------------------------------------------------
@@ -2396,7 +2397,8 @@ static bool bcp_decompress_bc45(bcp_context* ctx, const void* input, size_t inpu
     for(uint32_t i=0; i<strip_index; ++i)
         strip_offset += (size_t)strips_offset_array[i] * sizeof(uint32_t);
 
-    assert(stream.length > strip_offset);
+    if (strip_offset >= stream.length)
+        return false;
 
     le_stream compressed_stream;
     le_init(&compressed_stream, &stream.buffer[strip_offset], stream.length - strip_offset);
@@ -2819,6 +2821,9 @@ static bool bcp_decompress_bc1_impl(bcp_context* ctx, const void* input, size_t 
     for(uint32_t j=0; j<8; ++j)
         ctx->strip_dict_enable |= (uint64_t)stream.buffer[stream.pos++] << (j*8);
 
+    if (stream.pos + ctx->top_table_size * sizeof(uint32_t) > stream.length)
+        return false;
+
     for(uint32_t i=0; i<ctx->top_table_size; ++i)
     {
         ctx->top_table[i] = 0;
@@ -2845,12 +2850,13 @@ static bool bcp_decompress_bc1_impl(bcp_context* ctx, const void* input, size_t 
     for(uint32_t i=0; i<strip_index; ++i)
         strip_offset += strips_offset_array[i] * sizeof(uint32_t);
 
-    assert(stream.length > strip_offset);
+    if (strip_offset >= stream.length)
+        return false;
 
     le_stream compressed_stream;
     le_init(&compressed_stream, &stream.buffer[strip_offset], stream.length - strip_offset);
     le_begin_decode(&compressed_stream);
-    
+
     bc1_block previous;
     unpack_strip_seed(ctx->strip_seed, &previous);
     color_dict dict;

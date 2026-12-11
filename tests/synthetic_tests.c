@@ -1657,6 +1657,226 @@ TEST tiny_random_maxsize(void)
     return roundtrip(image, width, height);
 }
 
+//-----------------------------------------------------------------------------------------------------------------------------
+// every prefix of a valid BC1 stream fed to the decoder: a call may return true only when the
+// prefix carried the whole of strip 0 (the first block row, gx = 1 at 16 px wide), in which case
+// the decode is byte-exact. the exact-size allocations let ASan catch any read past input_length
+// (regression: the top-table loop read top_table_size * 4 bytes without a bounds check)
+TEST truncated_bc1_stream(void)
+{
+    const uint32_t width = 16;
+    const uint32_t height = 256;
+
+    bc1_block image[TINY_IMAGE_BLOCKS];
+    for (uint32_t i = 0; i < TINY_IMAGE_BLOCKS; ++i)
+    {
+        // 128 distinct index words on two blocks each: a 128-entry top table, a wide header
+        // region for the truncation scan to walk through
+        image[i] = (bc1_block)
+        {
+            .color = {red, cyan},
+            .indices = 0x01010101u * (i / 2 + 1)
+        };
+    }
+
+    bcp_context* ctx = bcp_init(NULL);
+    ASSERT(ctx != NULL);
+
+    const size_t cap = packed_bc1_maxsize(width, height);
+    uint8_t* full = malloc(cap);
+    ASSERT(full != NULL);
+
+    uint32_t num_strips = 0;
+    const size_t full_size = bcp_compress_bc1(ctx, image, width, height, full, cap, &num_strips);
+    ASSERT(full_size != 0);
+
+    bc1_block* out = malloc(TINY_IMAGE_BLOCKS * sizeof(bc1_block));
+    ASSERT(out != NULL);
+
+    for (size_t m = 1; m < full_size; m += 16)
+    {
+        uint8_t* prefix = malloc(m);
+        ASSERT(prefix != NULL);
+        memcpy(prefix, full, m);
+
+        if (bcp_decompress_bc1(ctx, prefix, m, width, height, num_strips, out, 0))
+            for (uint32_t i = 0; i < width / 4; ++i)
+            {
+                ASSERT_EQ(out[i].color[0], image[i].color[0]);
+                ASSERT_EQ(out[i].color[1], image[i].color[1]);
+                ASSERT_EQ(out[i].indices, image[i].indices);
+            }
+
+        free(prefix);
+    }
+
+    free(out);
+    free(full);
+    bcp_terminate(ctx);
+
+    PASS();
+}
+
+//-----------------------------------------------------------------------------------------------------------------------------
+// strip offset array of a BC1 stream: the 21 models of 3 + num_symbols bytes, the top-table size
+// and flat-index bytes, align4, the seed / predictor / dict-enable words, the top table, align2
+static size_t bc1_offset_array(const uint8_t* stream)
+{
+    size_t pos = 0;
+    for (uint32_t i = 0; i < 21; ++i)
+    {
+        const size_t ns = (size_t)stream[pos] + 1;
+        pos += 3 + ns;
+    }
+
+    const uint32_t tt_size = (uint32_t)stream[pos++] + 1;
+    pos += 1; // flat-index byte
+    pos = (pos + 3) & ~(size_t)3;
+    pos += 4 + 8 + 8; // seed + predictor + dict-enable
+    pos += tt_size * 4;
+    return (pos + 1) & ~(size_t)1; // align2 -> strip offsets
+}
+
+//-----------------------------------------------------------------------------------------------------------------------------
+// strip offset array of a BC4 stream (one channel): the 69 models of the channel (2 endpoints,
+// MTF-8, first index, dictionary rank, 64 index models), the 2 seed bytes, the header byte,
+// align4, the dict-enable word, align2
+static size_t bc4_offset_array(const uint8_t* stream)
+{
+    size_t pos = 0;
+    for (uint32_t i = 0; i < 69; ++i)
+    {
+        const size_t ns = (size_t)stream[pos] + 1;
+        pos += 3 + ns;
+    }
+
+    pos += 2 + 1; // seeds + header byte
+    pos = (pos + 3) & ~(size_t)3;
+    pos += 8; // dict-enable word
+    return (pos + 1) & ~(size_t)1; // align2 -> strip offsets
+}
+
+//-----------------------------------------------------------------------------------------------------------------------------
+// a corrupted strip offset (delta of 0xFFFF dwords): the decoder must reject the stream instead
+// of tripping the assert (the project builds keep asserts live) or seeking past the input in an
+// NDEBUG build (regression: assert abort / heap OOB read in le_refill)
+TEST corrupt_strip_offsets(void)
+{
+    const uint32_t width = 16;
+    const uint32_t height = 256;
+
+    bc1_block image[TINY_IMAGE_BLOCKS];
+    for (uint32_t i = 0; i < TINY_IMAGE_BLOCKS; ++i)
+        image[i] = (bc1_block) { .color = {red, cyan}, .indices = 0x55555555u };
+
+    bc4_block image4[TINY_IMAGE_BLOCKS];
+    for (uint32_t i = 0; i < TINY_IMAGE_BLOCKS; ++i)
+    {
+        image4[i].endpoint[0] = 0x10;
+        image4[i].endpoint[1] = 0x20;
+        for (uint32_t j = 0; j < 6; ++j)
+            image4[i].indices[j] = (uint8_t)(i + j);
+    }
+
+    bcp_context* ctx = bcp_init(NULL);
+    ASSERT(ctx != NULL);
+
+    bc1_block* out = malloc(TINY_IMAGE_BLOCKS * sizeof(bc1_block));
+    ASSERT(out != NULL);
+    bc4_block* out4 = malloc(TINY_IMAGE_BLOCKS * sizeof(bc4_block));
+    ASSERT(out4 != NULL);
+
+    uint32_t num_strips = 0;
+    const size_t cap = packed_bc1_maxsize(width, height);
+    uint8_t* stream = malloc(cap);
+    ASSERT(stream != NULL);
+    const size_t bc1_size = bcp_compress_bc1(ctx, image, width, height, stream, cap, &num_strips);
+    ASSERT(bc1_size != 0);
+    ASSERT(bcp_decompress_bc1(ctx, stream, bc1_size, width, height, num_strips, out, 1));
+
+    uint16_t* offsets = (uint16_t*)(stream + bc1_offset_array(stream));
+    offsets[0] = 0xFFFF; // strip 1 would start ~256 KiB past the end of the stream
+    ASSERT(bcp_decompress_bc1(ctx, stream, bc1_size, width, height, num_strips, out, 1) == false);
+
+    const size_t cap4 = packed_bc4_maxsize(width, height);
+    uint8_t* stream4 = malloc(cap4);
+    ASSERT(stream4 != NULL);
+    const size_t bc4_size = bcp_compress_bc4(ctx, image4, width, height, stream4, cap4, &num_strips);
+    ASSERT(bc4_size != 0);
+    ASSERT(bcp_decompress_bc4(ctx, stream4, bc4_size, width, height, num_strips, out4, 1));
+
+    uint16_t* offsets4 = (uint16_t*)(stream4 + bc4_offset_array(stream4));
+    offsets4[0] = 0xFFFF;
+    ASSERT(bcp_decompress_bc4(ctx, stream4, bc4_size, width, height, num_strips, out4, 1) == false);
+
+    free(out4);
+    free(out);
+    free(stream4);
+    free(stream);
+    bcp_terminate(ctx);
+
+    PASS();
+}
+
+//-----------------------------------------------------------------------------------------------------------------------------
+// a crafted first-index model alphabet holding a value above 7: every decoded block reads
+// idx[0] = 31, and the pixel context (31 * 8) & 255 = 248 indexed the 64-entry context model
+// array out of bounds (regression: ASan heap-buffer-overflow inside bcp_context). the decoder
+// must mask the context and still decode the intact stream
+TEST crafted_bc4_alphabet(void)
+{
+    const uint32_t width = 16;
+    const uint32_t height = 256;
+
+    bc4_block image[TINY_IMAGE_BLOCKS];
+    for (uint32_t i = 0; i < TINY_IMAGE_BLOCKS; ++i)
+    {
+        image[i].endpoint[0] = 0x10;
+        image[i].endpoint[1] = 0x20; // distinct endpoints: no flat block, every block emits its payload
+
+        // 48-bit word: first index 5 on every block (a single-symbol first-index model), the
+        // remaining indices varying so the word is not uniform
+        uint64_t word = 5;
+        for (uint32_t j = 1; j < 16; ++j)
+            word |= (uint64_t)((i + j) & 7) << (3 * j);
+        for (uint32_t j = 0; j < 6; ++j)
+            image[i].indices[j] = (uint8_t)(word >> (8 * j));
+    }
+
+    bcp_context* ctx = bcp_init(NULL);
+    ASSERT(ctx != NULL);
+
+    const size_t cap = packed_bc4_maxsize(width, height);
+    uint8_t* stream = malloc(cap);
+    ASSERT(stream != NULL);
+
+    uint32_t num_strips = 0;
+    const size_t stream_size = bcp_compress_bc4(ctx, image, width, height, stream, cap, &num_strips);
+    ASSERT(stream_size != 0);
+
+    bc4_block* out = malloc(TINY_IMAGE_BLOCKS * sizeof(bc4_block));
+    ASSERT(out != NULL);
+
+    // the first-index model is the 4th model of the channel (2 endpoints, MTF-8, then it);
+    // patch its alphabet[0] from 5 to 31
+    size_t pos = 0;
+    for (uint32_t m = 0; m < 3; ++m)
+    {
+        const size_t ns = (size_t)stream[pos] + 1;
+        pos += 3 + ns;
+    }
+    ASSERT(stream[pos + 3] == 5);
+    stream[pos + 3] = 31;
+
+    ASSERT(bcp_decompress_bc4(ctx, stream, stream_size, width, height, num_strips, out, 0) == true);
+
+    free(out);
+    free(stream);
+    bcp_terminate(ctx);
+
+    PASS();
+}
+
 
 //-----------------------------------------------------------------------------------------------------------------------------
 SUITE(suite_synthetic)
@@ -1705,4 +1925,7 @@ SUITE(suite_synthetic)
     RUN_TEST(invalid_dimensions);
     RUN_TEST(partial_mem_interface);
     RUN_TEST(tiny_random_maxsize);
+    RUN_TEST(truncated_bc1_stream);
+    RUN_TEST(corrupt_strip_offsets);
+    RUN_TEST(crafted_bc4_alphabet);
 }

@@ -784,11 +784,12 @@ void bc45_decode_strip(const device uint8_t* input,
 
     // index-word dictionary enable: one uint64 per channel, bit i = tile i, a contiguous block
     // after the header bytes
+    bool dict_enable[NumChannels];
+    pos = (pos + 3) & ~(uint64_t)3; // u32-aligned in the stream, so read the words directly
+
     if (pos + 8 * NumChannels > length)
         return;
 
-    bool dict_enable[NumChannels];
-    pos = (pos + 3) & ~(uint64_t)3; // u32-aligned in the stream, so read the words directly
     for (uint c = 0; c < NumChannels; ++c)
     {
         uint64_t enable = (uint64_t)read_u32(input, pos) | ((uint64_t)read_u32(input, pos + 4) << 32);
