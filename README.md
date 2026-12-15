@@ -15,8 +15,8 @@ An asymmetric lossless compressor for BC1, BC4 and BC5 textures, designed for fa
 | Block type |  Average compression from the image suite |
 |:-----: | :------------:
 | BC1 | 1.50:1
-| [BC4](logs/bc4_zip.md) | 1.36:1
-| BC5 | 1.1:1
+| [BC4](logs/bc4_zip.md) | 1.40:1
+| BC5 | 1.13:1
 
 All compression ratios are better than zlib.
 
@@ -43,7 +43,7 @@ flowchart LR
     A["standard BC1<br/>8 B per 4x4 block"] --> P1
     subgraph CPU["CPU compressor"]
         direction LR
-        P1["pass 1<br/>top table + histograms"] --> FIT["fit 21 models<br/>rank, k, q_escape"]
+        P1["pass 1<br/>top table + histograms"] --> FIT["fit 21 models<br/>rank, mode, parameters"]
         FIT --> P2["pass 2<br/>encode 64 tile streams"]
     end
     P2 --> S[("stream")]
@@ -51,7 +51,7 @@ flowchart LR
     GPU --> OUT["standard BC1<br/>byte-exact"]
 ```
 
-* **Rice-Golomb coding** instead of arithmetic/Huffman — decoding is integer math + bit manipulation only.
+* **Rice-Golomb coding, with per-model Go3 and 8-symbol Huffman options** — no arithmetic coder; decoding is bit manipulation plus a small static lookup table.
 * **Static symbol ranking** — frequent symbols get the lowest indices; rank tables come from a histogram.
 * **Parallel decompression** — 64 independent tiles, no inter-thread state.
 
@@ -65,10 +65,11 @@ Shared by all formats. Each model: symbol count, Rice `k`, raw-byte escape `q_es
 | -----: | ------------: | -------------------------- |
 |      0 |             1 | Number of symbols − 1      |
 |      1 |             1 | Model flags + parameter    |
-|      2 |             1 | Raw-byte escape `q_escape` |
+|      2 |             1 | Raw-byte escape `q_escape` / Huffman shape id |
 |      3 | `num_symbols` | Sorted rank table          |
 
-* Byte 1: bit 7 = raw fixed-width mode, bit 6 = Go3 mode, lower bits = `k` / width.
+* Byte 1: bit 7 = raw fixed-width mode, bit 6 = Go3 mode, bit 5 = Huffman mode (8-symbol BC4/BC5 index models only), lower bits = `k` / width.
+* Huffman (BC4/BC5 8-symbol index models only): complete 8-leaf prefix code chosen from the 15 sorted full-tree length shapes with maximum code length 6; the shape id is stored in `q_escape`, the alphabet remains frequency-sorted, and the canonical codes follow from the shape. All 8-symbol index models use Huffman and store all 8 symbols (zero-frequency symbols sorted last).
 * Rank table: only symbols that occur, sorted by frequency (ties: lower symbol first). Max size `3 + 256 = 259` bytes, no padding between models.
 * Rice: a rank is `q = rank >> k` unary ones, a zero, then `k` remainder bits.
 * Go3 (optional per model): divisor `m = 3·2^k`, quotient `q = floor(rank/m)` unary, remainder `r = rank - q·m` in truncated binary (`ceil(log2(m))` bits, the short codes `b-1` bits when `r < 2^b - m`). Selected only when its exact histogram bit count beats Rice/raw.
@@ -206,14 +207,14 @@ distance = popcount(block_indices XOR table_entry)
 
 ## BC4 / BC5
 
-BC4 (one 8-bit channel), BC5 (red + green). Reuse the BC1 machinery: static Rice-Golomb models, 64 tiles, self-describing stream. Entry points `packed_bc4_maxsize` / `bcp_compress_bc4` / `bcp_decompress_bc4` (same for `bc5`), same signature shape as BC1.
+BC4 (one 8-bit channel), BC5 (red + green). Reuse the BC1 machinery: static entropy models (Rice/Go3/raw, plus Huffman on the 8-symbol index models), 64 tiles, self-describing stream. Entry points `packed_bc4_maxsize` / `bcp_compress_bc4` / `bcp_decompress_bc4` (same for `bc5`), same signature shape as BC1.
 
 ```mermaid
 flowchart LR
     A["standard BC4/BC5<br/>8 B per channel per 4x4 block"] --> P1
     subgraph CPU["CPU compressor"]
         direction LR
-        P1["pre-passes<br/>histograms, MTF-8, flat,<br/>dictionary decisions"] --> FIT["fit 69 models / channel<br/>rank, k, q_escape"]
+        P1["pre-passes<br/>histograms, MTF-8, flat,<br/>dictionary decisions"] --> FIT["fit 69 models / channel<br/>rank, mode, parameters"]
         FIT --> P2["encode 64 tile streams"]
     end
     P2 --> S[("stream")]
@@ -261,15 +262,17 @@ rank 8     → escape: the two wrapped endpoint deltas; the new pair is inserted
 **Indices** — encoded in raster order:
 
 ```text
-index 0:  static 8-symbol model (the Rice/raw fallback of the fitter is the self-gate)
-index i:  symbol = prediction XOR index[i], static 8-symbol model
+index 0:  static 8-symbol Huffman model
+index i:  symbol = prediction XOR index[i], static 8-symbol Huffman model
           prediction = index[i-1]   (left; at a row start, index[i-4], the one above)
           context    = left * 8 + top  →  64 models + 1 first-index model per channel
 ```
 
 * Missing neighbor defaults to 0. 8-symbol models use a compact 8-entry rank table (`3 + num_symbols ≤ 11` bytes each).
 
-**Flat blocks** — per-channel mode 1 when at least one block has identical endpoints and every such block holds the same 3-bit value; flat blocks then store no index payload. One header byte per channel: `mode | value << 1`.
+**Flat blocks** — per-channel mode 1 when at least one block has identical endpoints and every such block holds the same 3-bit value; flat blocks then store no index payload. One header byte per channel: `mode | value << 1`, with bit 4 = endpoint MTF-8 enable.
+
+**Compatibility (v3.0.0)** — BC4/BC5 8-symbol index models are always Huffman-coded; streams written before v3.0.0 that use Rice/Go3/raw for those models do not decode.
 
 **Index-word dictionary**
 
@@ -295,7 +298,7 @@ rank 255    → escape: the full payload; the word is inserted at the front
 
 * GPU: the brick AO / normal maps (1024×1024, `images/bc4` / `images/bc5`). Run with the Metal validation layer on (`METAL_VALIDATION=1 ./build/unit_tests`).
 * CPU: 14 synthetic 256×256 roundtrips (flat / checkerboard / gradient / SplitMix32 random, as BC4 and BC5, flat-index variants, per-channel independence; repeated pairs and cycling words asserted strictly smaller than their all-distinct controls). Tests check results only — byte-exact roundtrips and stream sizes.
-* CPU: 6 maps (`images/bc4`) + 4 normal maps (`images/bc5`) via stb_dxt; suite average must stay above 1.05. Measured: **1.3623:1** BC4 (1.0920 – 2.4040, the max being the mostly-flat font atlas) and **1.0993:1** BC5 (1.0629 – 1.1339); zlib achieves 1.010563:1 on the same images.
+* CPU: 6 maps (`images/bc4`) + 4 normal maps (`images/bc5`) via stb_dxt; suite average must stay above 1.05. Measured: **1.4030:1** BC4 (1.1107 – 2.5211, the max being the mostly-flat font atlas) and **1.1250:1** BC5 (1.0883 – 1.1634); zlib achieves 1.010563:1 on the same images.
 
 The 8-bit formats leave less headroom than BC1: the indices sit close to 3 near-uniform bits each, so most of the gain comes from the endpoint deltas.
 
@@ -306,7 +309,7 @@ BC1 color + BC4 alpha in the standard D3D layout, 16 bytes per 4×4 block. Entry
 * **Scheme** — composition of the two pipelines: BC1 on the color half, single-channel BC4 on the alpha half. No payload logic, model, or context state is new — the tiles, zigzag chains, predictors, top table, dictionaries, and models are all the existing ones, fitted on their own half.
 * **Stream** — self-describing: a u32 LE prefix (BC1 substream size), then the BC1 stream of the color half, then the BC4 stream of the alpha half (1 channel). Each substream is self-contained; the halves share the 64-tile split, so one `bcp_decompress_bc3` call decodes one tile of both.
 * **Status** — CPU only (BC3 is niche; no Metal decoder, the BC1/BC4 kernels cover the two halves). `width >= 16`, `height >= 256`. Output buffer ≥ `packed_bc3_maxsize` (2× 32 bytes per 4×4 block) + 4-byte prefix.
-* **Validation** — byte-exact on CPU: 5 synthetic 256×256 roundtrips (flat / flat-index uniform / checkerboard / gradient / random, both halves at once); 2 albedo + alpha maps (`images/bc3`), suite average must stay above 2.7:1 — measured **4.4859:1** (4.8832:1 leak-stain_albedo, 4.0886:1 leaves).
+* **Validation** — byte-exact on CPU: 5 synthetic 256×256 roundtrips (flat / flat-index uniform / checkerboard / gradient / random, both halves at once); 2 albedo + alpha maps (`images/bc3`), suite average must stay above 2.7:1 — measured **4.5004:1** (4.9124:1 leak-stain_albedo, 4.0885:1 leaves).
 
 ## Images
 

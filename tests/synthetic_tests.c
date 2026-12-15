@@ -187,6 +187,74 @@ TEST golomb3_model(void)
 }
 
 //-----------------------------------------------------------------------------------------------------------------------------
+TEST bc45_huffman_model(void)
+{
+    const uint32_t width = 16;
+    const uint32_t height = 256;
+    bc4_block image[TINY_IMAGE_BLOCKS];
+    uint32_t rng_state = 0x9E3779B9u;
+
+    for (uint32_t i = 0; i < TINY_IMAGE_BLOCKS; ++i)
+    {
+        image[i].endpoint[0] = 0xC0;
+        image[i].endpoint[1] = 0x30;
+
+        const uint32_t bucket = i % 100;
+        const uint8_t first = (bucket < 50) ? 0 : (bucket < 75) ? 1 : (bucket < 87) ? 2 : (bucket < 94) ? 3
+                            : (bucket < 97) ? 4 : (bucket < 99) ? 5 : (uint8_t)((i & 1) ? 6 : 7);
+
+        uint64_t word = first;
+        for (uint32_t j = 1; j < 16; ++j)
+            word |= (uint64_t)(splitmix32(&rng_state) & 7u) << (3 * j);
+        for (uint32_t j = 0; j < 6; ++j)
+            image[i].indices[j] = (uint8_t)(word >> (8 * j));
+    }
+
+    bcp_context* ctx = bcp_init(NULL);
+    ASSERT(ctx != NULL);
+
+    const size_t cap = packed_bc4_maxsize(width, height);
+    uint8_t* stream = malloc(cap);
+    ASSERT(stream != NULL);
+
+    uint32_t num_strips = 0;
+    const size_t stream_size = bcp_compress_bc4(ctx, image, width, height, stream, cap, &num_strips);
+    ASSERT(stream_size != 0);
+
+    size_t pos = 0;
+    size_t first_huffman = 0;
+    uint32_t huffman_models = 0;
+    for (uint32_t i = 0; i < 69; ++i)
+    {
+        const size_t ns = (size_t)stream[pos] + 1;
+        if (stream[pos + 1] & 0x20)
+        {
+            if (huffman_models == 0)
+                first_huffman = pos;
+            huffman_models++;
+        }
+        pos += 3 + ns;
+    }
+    ASSERT(huffman_models > 0);
+
+    bc4_block* out = malloc(TINY_IMAGE_BLOCKS * sizeof(bc4_block));
+    ASSERT(out != NULL);
+    for (uint32_t s = 0; s < num_strips; ++s)
+        ASSERT(bcp_decompress_bc4(ctx, stream, stream_size, width, height, num_strips, out, s));
+
+    ASSERT_EQ(memcmp(out, image, sizeof(image)), 0);
+
+    stream[first_huffman + 2] = 16;
+    ASSERT(!bcp_decompress_bc4(ctx, stream, stream_size, width, height, num_strips, out, 0));
+
+    free(out);
+    free(stream);
+    bcp_terminate(ctx);
+
+    PASS();
+}
+
+//-----------------------------------------------------------------------------------------------------------------------------
 // Pseudo-random block generation using SplitMix32
 TEST random_splitmix32(void)
 {
@@ -2110,6 +2178,7 @@ SUITE(suite_synthetic)
     RUN_TEST(checkerboard);
     RUN_TEST(gradient);
     RUN_TEST(golomb3_model);
+    RUN_TEST(bc45_huffman_model);
     RUN_TEST(random_splitmix32);
     RUN_TEST(bc45_flat);
     RUN_TEST(bc45_flat_uniform);
