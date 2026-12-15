@@ -553,7 +553,8 @@ static inline uint8_t golomb3_decode(le_stream* s, uint8_t k, uint8_t q_escape)
 
     uint64_t shifted = s->bit_reservoir >> prefix_bits;
     uint32_t v = (uint32_t)(shifted & ((1u << short_bits) - 1u));
-    uint32_t total_bits = prefix_bits + short_bits + ((v < cut) ? 0u : 1u);
+    uint32_t long_code = (v >= cut) ? 1u : 0u;
+    uint32_t total_bits = prefix_bits + short_bits + long_code;
     if ((total_bits >= 64) || (s->bits_available < total_bits))
     {
         s->status = LE_BUFFER_OVERRUN;
@@ -563,7 +564,8 @@ static inline uint8_t golomb3_decode(le_stream* s, uint8_t k, uint8_t q_escape)
     s->bit_reservoir >>= total_bits;
     s->bits_available -= total_bits;
 
-    uint32_t r = (v < cut) ? v : (cut + (((v - cut) << 1) | (uint32_t)((shifted >> short_bits) & 1u)));
+    uint32_t extra = (uint32_t)(shifted >> short_bits) & 1u;
+    uint32_t r = v + ((v - cut + extra) & (0u - long_code));
     return (uint8_t)(q * (3u << k) + r);
 }
 
