@@ -591,12 +591,12 @@ static inline uint8_t le_decode_symbol(le_stream *restrict s, le_model *restrict
 {
     uint8_t index;
 
-    if (model->k & LE_K_RAW)
-        index = le_read_bits(s, (uint8_t)(model->k & LE_K_PARAM_MASK));
-    else if (model->k & LE_K_GOLOMB3)
-        index = golomb3_decode(s, model->k & LE_K_PARAM_MASK, model->q_escape);
-    else
+    if ((model->k & (LE_K_RAW | LE_K_GOLOMB3)) == 0)
         index = rice_decode(s, model->k & LE_K_PARAM_MASK, model->q_escape);
+    else if (model->k & LE_K_RAW)
+        index = le_read_bits(s, (uint8_t)(model->k & LE_K_PARAM_MASK));
+    else
+        index = golomb3_decode(s, model->k & LE_K_PARAM_MASK, model->q_escape);
 
     return model->alphabet[index];
 }
