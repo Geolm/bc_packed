@@ -129,6 +129,64 @@ TEST gradient(void)
 }
 
 //-----------------------------------------------------------------------------------------------------------------------------
+// Go3 mode: a skewed delta distribution selects the per-model Go3 option (bit 6 of the model k
+// byte) and still round-trips byte-exact
+TEST golomb3_model(void)
+{
+    const uint32_t width = 16;
+    const uint32_t height = 256;
+    bc1_block image[TINY_IMAGE_BLOCKS];
+    uint16_t color = 0x1234;
+
+    for (uint32_t i = 0; i < TINY_IMAGE_BLOCKS; ++i)
+    {
+        uint16_t delta = ((i * 7) % 10 < 7) ? 0 : (uint16_t)(1 + ((i * 3) % 3));
+        color += delta;
+        image[i] = (bc1_block) { .color = {color, (uint16_t)(color ^ 0x8421)}, .indices = 0x55555555u };
+    }
+
+    bcp_context* ctx = bcp_init(NULL);
+    ASSERT(ctx != NULL);
+
+    const size_t cap = packed_bc1_maxsize(width, height);
+    uint8_t* stream = malloc(cap);
+    ASSERT(stream != NULL);
+
+    uint32_t num_strips = 0;
+    const size_t stream_size = bcp_compress_bc1(ctx, image, width, height, stream, cap, &num_strips);
+    ASSERT(stream_size != 0);
+
+    size_t pos = 0;
+    uint32_t go3_models = 0;
+    for (uint32_t i = 0; i < 21; ++i)
+    {
+        const size_t ns = (size_t)stream[pos] + 1;
+        if (stream[pos + 1] & 0x40)
+            go3_models++;
+        pos += 3 + ns;
+    }
+    ASSERT(go3_models > 0);
+
+    bc1_block* out = malloc(TINY_IMAGE_BLOCKS * sizeof(bc1_block));
+    ASSERT(out != NULL);
+    for (uint32_t s = 0; s < num_strips; ++s)
+        ASSERT(bcp_decompress_bc1(ctx, stream, stream_size, width, height, num_strips, out, s));
+
+    for (uint32_t i = 0; i < TINY_IMAGE_BLOCKS; ++i)
+    {
+        ASSERT_EQ(out[i].color[0], image[i].color[0]);
+        ASSERT_EQ(out[i].color[1], image[i].color[1]);
+        ASSERT_EQ(out[i].indices, image[i].indices);
+    }
+
+    free(out);
+    free(stream);
+    bcp_terminate(ctx);
+
+    PASS();
+}
+
+//-----------------------------------------------------------------------------------------------------------------------------
 // Pseudo-random block generation using SplitMix32
 TEST random_splitmix32(void)
 {
@@ -2051,6 +2109,7 @@ SUITE(suite_synthetic)
     RUN_TEST(flat);
     RUN_TEST(checkerboard);
     RUN_TEST(gradient);
+    RUN_TEST(golomb3_model);
     RUN_TEST(random_splitmix32);
     RUN_TEST(bc45_flat);
     RUN_TEST(bc45_flat_uniform);

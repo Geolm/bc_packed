@@ -70,6 +70,10 @@ constant uint BC4_INDEX_DIM = 8;           // bc4/bc5 index context: the 8 x 8 [
 constant uint BC4_INDEX_CONTEXTS = BC4_INDEX_DIM * BC4_INDEX_DIM;
 constant uint BC4_DICT_SIZE = 255;         // bc4/bc5 index-word dictionary: list length, the rank model holds + 1 escape
 constant uint LE_MAX_K = 8;
+constant uint LE_MAX_GO3_K = 6;
+constant uint LE_K_RAW = 1u << 7;
+constant uint LE_K_GOLOMB3 = 1u << 6;
+constant uint LE_K_PARAM_MASK = 0x0fu;
 constant int COLOR_DELTA_OFFSET = 1 << 6; // 64: bias of the signed color deltas
 
 // shared by every kernel: the stream carries no width / height / format, the caller provides them
@@ -84,7 +88,7 @@ typedef struct
 typedef struct
 {
     uint8_t alphabet[LE_ALPHABET_SIZE];
-    uint8_t k;          // bit 7 = raw mode flag, lower bits = raw bit width or rice k
+    uint8_t k;          // bit 7 = special mode, bit 6 = raw (0 = Go3), lower bits = parameter
     uint8_t q_escape;
     uint16_t num_symbols;
 } model_t;
@@ -93,7 +97,7 @@ typedef struct
 typedef struct
 {
     uint8_t alphabet[BC4_INDEX_ALPHABET_SIZE];
-    uint8_t k;          // bit 7 = raw mode flag, lower bits = raw bit width or rice k
+    uint8_t k;          // bit 7 = special mode, bit 6 = raw (0 = Go3), lower bits = parameter
     uint8_t q_escape;
     uint16_t num_symbols;
 } model8_t;
@@ -226,11 +230,65 @@ uint8_t rice_decode(thread bit_stream_t* s, uint32_t k, uint32_t q_escape)
 }
 
 //-----------------------------------------------------------------------------------------------------------------------------
+uint8_t golomb3_decode(thread bit_stream_t* s, uint32_t k, uint32_t q_escape)
+{
+    if (s->bits_available < 32)
+        bs_refill(s);
+
+    uint64_t mask = ~s->bit_reservoir | (((uint64_t)1) << 63);
+    uint32_t lo = (uint32_t)mask;
+    uint32_t hi = (uint32_t)(mask >> 32);
+    uint32_t q = (lo != 0) ? (uint32_t)ctz((int)lo) : ((uint32_t)32u + (uint32_t)ctz((int)hi));
+
+    if (q >= q_escape)
+    {
+        if ((q_escape + 1u) >= 64u || s->bits_available < (q_escape + 1u))
+        {
+            s->overrun = true;
+            return 0;
+        }
+        s->bit_reservoir >>= (q_escape + 1u);
+        s->bits_available -= (q_escape + 1u);
+        return bs_read_byte(s);
+    }
+
+    uint32_t cut = 1u << k;
+    uint32_t short_bits = k + 1u;
+    uint32_t prefix_bits = q + 1u;
+    if (prefix_bits >= 64u)
+    {
+        s->overrun = true;
+        return 0;
+    }
+
+    uint64_t shifted = s->bit_reservoir >> prefix_bits;
+    uint32_t v = (uint32_t)(shifted & ((((uint32_t)1) << short_bits) - 1u));
+    uint32_t total_bits = prefix_bits + short_bits + ((v < cut) ? 0u : 1u);
+    if ((s->bits_available < total_bits) || (total_bits >= 64u))
+    {
+        s->overrun = true;
+        return 0;
+    }
+
+    s->bit_reservoir >>= total_bits;
+    s->bits_available -= total_bits;
+
+    uint32_t r = (v < cut) ? v : (cut + (((v - cut) << 1) | (uint32_t)((shifted >> short_bits) & 1u)));
+    return (uint8_t)(q * (3u << k) + r);
+}
+
+//-----------------------------------------------------------------------------------------------------------------------------
 // decodes one symbol: read the rank (fixed-width in raw mode, otherwise Rice), then map it
 // back through the rank table
 uint8_t decode_symbol(thread bit_stream_t* s, const thread model_t* m)
 {
-    uint8_t index = (m->k & 0x80) ? bs_read_bits(s, m->k & 0x7f) : rice_decode(s, m->k, m->q_escape);
+    uint8_t index;
+    if ((m->k & 0x80) == 0)
+        index = rice_decode(s, m->k, m->q_escape);
+    else if (m->k & 0x40)
+        index = bs_read_bits(s, m->k & LE_K_PARAM_MASK);
+    else
+        index = golomb3_decode(s, m->k & LE_K_PARAM_MASK, m->q_escape);
 
     return m->alphabet[index];
 }
@@ -241,7 +299,13 @@ uint8_t decode_symbol(thread bit_stream_t* s, const thread model_t* m)
 // rank < num_symbols, the encoder only writes the ranks of the symbols it fitted)
 uint8_t decode_symbol8(thread bit_stream_t* s, const thread model8_t* m)
 {
-    uint8_t index = (m->k & 0x80) ? bs_read_bits(s, m->k & 0x7f) : rice_decode(s, m->k, m->q_escape);
+    uint8_t index;
+    if ((m->k & 0x80) == 0)
+        index = rice_decode(s, m->k, m->q_escape);
+    else if (m->k & 0x40)
+        index = bs_read_bits(s, m->k & LE_K_PARAM_MASK);
+    else
+        index = golomb3_decode(s, m->k & LE_K_PARAM_MASK, m->q_escape);
 
     return (index < m->num_symbols) ? m->alphabet[index] : 0;
 }
@@ -273,9 +337,13 @@ bool load_model(const device uint8_t* input, uint64_t length, thread uint64_t* p
     uint8_t k = input[*pos + 1];
     uint8_t q_escape = input[*pos + 2];
 
-    // k stores the raw-mode flag in bit 7 and a width / rice parameter (<= LE_MAX_K) in the lower bits
-    if ((k & 0x7f) > LE_MAX_K)
-        k = (uint8_t)((k & 0x80) | LE_MAX_K);
+    uint8_t k_value = k & (uint8_t)LE_K_PARAM_MASK;
+    if (k & (uint8_t)LE_K_RAW)
+        k = (uint8_t)(0xC0u | ((k_value > LE_MAX_K) ? LE_MAX_K : k_value));
+    else if (k & (uint8_t)LE_K_GOLOMB3)
+        k = (uint8_t)(0x80u | ((k_value > LE_MAX_GO3_K) ? LE_MAX_GO3_K : k_value));
+    else
+        k = (k_value > LE_MAX_K) ? (uint8_t)LE_MAX_K : k_value;
 
     *pos += 3;
     if (*pos + num_symbols > length)
@@ -309,9 +377,13 @@ bool load_model8(const device uint8_t* input, uint64_t length, thread uint64_t* 
     uint8_t k = input[*pos + 1];
     uint8_t q_escape = input[*pos + 2];
 
-    // k stores the raw-mode flag in bit 7 and a width / rice parameter (<= LE_MAX_K) in the lower bits
-    if ((k & 0x7f) > LE_MAX_K)
-        k = (uint8_t)((k & 0x80) | LE_MAX_K);
+    uint8_t k_value = k & (uint8_t)LE_K_PARAM_MASK;
+    if (k & (uint8_t)LE_K_RAW)
+        k = (uint8_t)(0xC0u | ((k_value > LE_MAX_K) ? LE_MAX_K : k_value));
+    else if (k & (uint8_t)LE_K_GOLOMB3)
+        k = (uint8_t)(0x80u | ((k_value > LE_MAX_GO3_K) ? LE_MAX_GO3_K : k_value));
+    else
+        k = (k_value > LE_MAX_K) ? (uint8_t)LE_MAX_K : k_value;
 
     *pos += 3;
     if (*pos + num_symbols > length)

@@ -14,7 +14,7 @@ An asymmetric lossless compressor for BC1, BC4 and BC5 textures, designed for fa
 
 | Block type |  Average compression from the image suite |
 |:-----: | :------------:
-| BC1 | 1.49:1
+| BC1 | 1.50:1
 | [BC4](logs/bc4_zip.md) | 1.36:1
 | BC5 | 1.1:1
 
@@ -64,12 +64,14 @@ Shared by all formats. Each model: symbol count, Rice `k`, raw-byte escape `q_es
 | Offset |  Size (bytes) | Description                |
 | -----: | ------------: | -------------------------- |
 |      0 |             1 | Number of symbols − 1      |
-|      1 |             1 | Rice `k` value             |
+|      1 |             1 | Model flags + parameter    |
 |      2 |             1 | Raw-byte escape `q_escape` |
 |      3 | `num_symbols` | Sorted rank table          |
 
+* Byte 1: bit 7 = raw fixed-width mode, bit 6 = Go3 mode, lower bits = `k` / width.
 * Rank table: only symbols that occur, sorted by frequency (ties: lower symbol first). Max size `3 + 256 = 259` bytes, no padding between models.
-* A rank is `q = rank >> k` unary ones, a zero, then `k` remainder bits.
+* Rice: a rank is `q = rank >> k` unary ones, a zero, then `k` remainder bits.
+* Go3 (optional per model): divisor `m = 3·2^k`, quotient `q = floor(rank/m)` unary, remainder `r = rank - q·m` in truncated binary (`ceil(log2(m))` bits, the short codes `b-1` bits when `r < 2^b - m`). Selected only when its exact histogram bit count beats Rice/raw.
 * A rank with `q >= q_escape` is written as `q_escape` ones, a zero, then the full 8-bit rank as a raw byte.
 * `(k, q_escape)` are searched jointly against the histogram to minimize total bits.
 * Near-uniform histograms fall back to a raw fixed-width code: bit 7 of `k` set, lower bits = width `ceil(log2(num_symbols))`; `q_escape` unused. Single-symbol models keep the Rice path.
@@ -293,7 +295,7 @@ rank 255    → escape: the full payload; the word is inserted at the front
 
 * GPU: the brick AO / normal maps (1024×1024, `images/bc4` / `images/bc5`). Run with the Metal validation layer on (`METAL_VALIDATION=1 ./build/unit_tests`).
 * CPU: 14 synthetic 256×256 roundtrips (flat / checkerboard / gradient / SplitMix32 random, as BC4 and BC5, flat-index variants, per-channel independence; repeated pairs and cycling words asserted strictly smaller than their all-distinct controls). Tests check results only — byte-exact roundtrips and stream sizes.
-* CPU: 6 maps (`images/bc4`) + 4 normal maps (`images/bc5`) via stb_dxt; suite average must stay above 1.05. Measured: **1.3608:1** BC4 (1.0920 – 2.4040, the max being the mostly-flat font atlas) and **1.0985:1** BC5 (1.0629 – 1.1339); zlib achieves 1.010563:1 on the same images.
+* CPU: 6 maps (`images/bc4`) + 4 normal maps (`images/bc5`) via stb_dxt; suite average must stay above 1.05. Measured: **1.3623:1** BC4 (1.0920 – 2.4040, the max being the mostly-flat font atlas) and **1.0993:1** BC5 (1.0629 – 1.1339); zlib achieves 1.010563:1 on the same images.
 
 The 8-bit formats leave less headroom than BC1: the indices sit close to 3 near-uniform bits each, so most of the gain comes from the endpoint deltas.
 
@@ -304,7 +306,7 @@ BC1 color + BC4 alpha in the standard D3D layout, 16 bytes per 4×4 block. Entry
 * **Scheme** — composition of the two pipelines: BC1 on the color half, single-channel BC4 on the alpha half. No payload logic, model, or context state is new — the tiles, zigzag chains, predictors, top table, dictionaries, and models are all the existing ones, fitted on their own half.
 * **Stream** — self-describing: a u32 LE prefix (BC1 substream size), then the BC1 stream of the color half, then the BC4 stream of the alpha half (1 channel). Each substream is self-contained; the halves share the 64-tile split, so one `bcp_decompress_bc3` call decodes one tile of both.
 * **Status** — CPU only (BC3 is niche; no Metal decoder, the BC1/BC4 kernels cover the two halves). `width >= 16`, `height >= 256`. Output buffer ≥ `packed_bc3_maxsize` (2× 32 bytes per 4×4 block) + 4-byte prefix.
-* **Validation** — byte-exact on CPU: 5 synthetic 256×256 roundtrips (flat / flat-index uniform / checkerboard / gradient / random, both halves at once); 2 albedo + alpha maps (`images/bc3`), suite average must stay above 2.7:1 — measured **4.4484:1** (4.8767:1 leak-stain_albedo, 4.0201:1 leaves).
+* **Validation** — byte-exact on CPU: 5 synthetic 256×256 roundtrips (flat / flat-index uniform / checkerboard / gradient / random, both halves at once); 2 albedo + alpha maps (`images/bc3`), suite average must stay above 2.7:1 — measured **4.4859:1** (4.8832:1 leak-stain_albedo, 4.0886:1 leaves).
 
 ## Images
 

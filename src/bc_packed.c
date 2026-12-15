@@ -44,7 +44,10 @@ static inline uint8_t le_ceil_log2(uint32_t n)
 
 #define LE_ALPHABET_SIZE (256U)
 #define LE_MAX_K (8)
+#define LE_MAX_GO3_K (6)
 #define LE_K_RAW (1 << 7)
+#define LE_K_GOLOMB3 (1 << 6)
+#define LE_K_PARAM_MASK (0x0f)
 
 #ifdef _MSC_VER
     #pragma intrinsic(_BitScanForward64)
@@ -306,6 +309,7 @@ static inline void le_static_model_init(le_model *model, const uint32_t* histogr
     uint64_t min_total_bits = UINT64_MAX;
 
     uint64_t q_count[LE_ALPHABET_SIZE]; // rank counts bucketed by q = rank >> k
+    uint64_t rem_bits_sum[LE_ALPHABET_SIZE];
 
     for (uint8_t candidate_k = 0; candidate_k < 8; ++candidate_k)
     {
@@ -345,6 +349,50 @@ static inline void le_static_model_init(le_model *model, const uint32_t* histogr
             {
                 min_total_bits = total_bits;
                 best_k = candidate_k;
+                best_q_escape = (uint8_t)q;
+            }
+        }
+    }
+
+    for (uint8_t candidate_k = 0; candidate_k <= LE_MAX_GO3_K; ++candidate_k)
+    {
+        uint32_t cut = 1u << candidate_k;
+        uint32_t max_q = 0;
+        uint64_t suffix = 0;
+
+        memset(q_count, 0, sizeof(q_count));
+        memset(rem_bits_sum, 0, sizeof(rem_bits_sum));
+        for (uint32_t index = 0; index < LE_ALPHABET_SIZE; ++index)
+        {
+            uint32_t count = freq_table[index].count;
+            if (count == 0) continue;
+
+            uint32_t q = ((index >> candidate_k) * 171u) >> 9;
+            uint32_t r = index - q * (3u << candidate_k);
+            q_count[q] += count;
+            rem_bits_sum[q] += (uint64_t)count * ((r < cut) ? (candidate_k + 1) : (candidate_k + 2));
+            suffix += count;
+            if (q > max_q)
+                max_q = q;
+        }
+
+        uint32_t max_q_escape = max_q + 1;
+        if (max_q_escape > 31)
+            max_q_escape = 31;
+        if (max_q_escape > 32u - (uint32_t)(candidate_k + 2))
+            max_q_escape = 32u - (uint32_t)(candidate_k + 2);
+
+        uint64_t prefix = 0;
+        for (uint32_t q = 1; q <= max_q_escape; ++q)
+        {
+            suffix -= q_count[q - 1];
+            prefix += q_count[q - 1] * q + rem_bits_sum[q - 1];
+
+            uint64_t total_bits = suffix * (q + 9) + prefix;
+            if (total_bits < min_total_bits)
+            {
+                min_total_bits = total_bits;
+                best_k = (uint8_t)(LE_K_GOLOMB3 | candidate_k);
                 best_q_escape = (uint8_t)q;
             }
         }
@@ -447,6 +495,79 @@ static inline uint8_t rice_decode(le_stream *s, uint8_t k, uint8_t q_escape)
 }
 
 //-----------------------------------------------------------------------------------------------------------------------------
+static inline void golomb3_encode(le_stream* s, uint32_t value, uint8_t k, uint8_t q_escape)
+{
+    uint32_t q = (((value >> k) * 171u) >> 9);
+    uint32_t r = value - q * (3u << k);
+    uint32_t q_limit = q_escape;
+
+    q = (q >= q_limit) ? q_limit : q;
+    le_write_bits(s, (1ULL << q) - 1ULL, (uint8_t)(q + 1));
+
+    if (q == q_limit)
+        le_write_byte(s, value);
+    else
+    {
+        uint32_t cut = 1u << k;
+        if (r < cut)
+            le_write_bits(s, r, (uint8_t)(k + 1));
+        else
+        {
+            uint32_t li = r - cut;
+            uint32_t code = cut + (li >> 1);
+            code |= (li & 1u) << (k + 1);
+            le_write_bits(s, code, (uint8_t)(k + 2));
+        }
+    }
+}
+
+//-----------------------------------------------------------------------------------------------------------------------------
+static inline uint8_t golomb3_decode(le_stream* s, uint8_t k, uint8_t q_escape)
+{
+    if (s->bits_available < 32)
+        le_refill(s);
+
+    uint32_t q = le_ctz64(~s->bit_reservoir | (1ULL << 63));
+    uint32_t q_limit = q_escape;
+
+    if (q >= q_limit)
+    {
+        if ((q_limit + 1) >= 64 || s->bits_available < (q_limit + 1))
+        {
+            s->status = LE_BUFFER_OVERRUN;
+            return 0;
+        }
+        s->bit_reservoir >>= (q_limit + 1);
+        s->bits_available -= (q_limit + 1);
+        return le_read_byte(s);
+    }
+
+    uint32_t cut = 1u << k;
+    uint32_t short_bits = k + 1;
+    uint32_t prefix_bits = q + 1;
+    if (prefix_bits >= 64)
+    {
+        s->status = LE_BUFFER_OVERRUN;
+        return 0;
+    }
+
+    uint64_t shifted = s->bit_reservoir >> prefix_bits;
+    uint32_t v = (uint32_t)(shifted & ((1u << short_bits) - 1u));
+    uint32_t total_bits = prefix_bits + short_bits + ((v < cut) ? 0u : 1u);
+    if ((total_bits >= 64) || (s->bits_available < total_bits))
+    {
+        s->status = LE_BUFFER_OVERRUN;
+        return 0;
+    }
+
+    s->bit_reservoir >>= total_bits;
+    s->bits_available -= total_bits;
+
+    uint32_t r = (v < cut) ? v : (cut + (((v - cut) << 1) | (uint32_t)((shifted >> short_bits) & 1u)));
+    return (uint8_t)(q * (3u << k) + r);
+}
+
+//-----------------------------------------------------------------------------------------------------------------------------
 // Encodes [value] by its rank in the model: a static model never changes, so the rank is the symbol.
 // In raw mode (bit 7 of k) the rank is written as a fixed-width bit field, otherwise with Rice.
 static inline void le_encode_symbol(le_stream *s, le_model *model, uint8_t value)
@@ -454,9 +575,11 @@ static inline void le_encode_symbol(le_stream *s, le_model *model, uint8_t value
     uint32_t index = model->index[value];
 
     if (model->k & LE_K_RAW)
-        le_write_bits(s, index, (uint8_t)(model->k & 0x7f));
+        le_write_bits(s, index, (uint8_t)(model->k & LE_K_PARAM_MASK));
+    else if (model->k & LE_K_GOLOMB3)
+        golomb3_encode(s, index, model->k & LE_K_PARAM_MASK, model->q_escape);
     else
-        rice_encode(s, index, model->k, model->q_escape);
+        rice_encode(s, index, model->k & LE_K_PARAM_MASK, model->q_escape);
 }
 
 //-----------------------------------------------------------------------------------------------------------------------------
@@ -467,9 +590,11 @@ static inline uint8_t le_decode_symbol(le_stream *restrict s, le_model *restrict
     uint8_t index;
 
     if (model->k & LE_K_RAW)
-        index = le_read_bits(s, (uint8_t)(model->k & 0x7f));
+        index = le_read_bits(s, (uint8_t)(model->k & LE_K_PARAM_MASK));
+    else if (model->k & LE_K_GOLOMB3)
+        index = golomb3_decode(s, model->k & LE_K_PARAM_MASK, model->q_escape);
     else
-        index = rice_decode(s, model->k, model->q_escape);
+        index = rice_decode(s, model->k & LE_K_PARAM_MASK, model->q_escape);
 
     return model->alphabet[index];
 }
@@ -482,13 +607,23 @@ static inline uint32_t le_symbol_cost(const le_model* model, uint8_t value)
     uint32_t index = model->index[value];
 
     if (model->k & LE_K_RAW)
-        return model->k & 0x7f;
+        return model->k & LE_K_PARAM_MASK;
 
-    uint32_t q = index >> model->k;
+    uint32_t k = model->k & LE_K_PARAM_MASK;
+    if (model->k & LE_K_GOLOMB3)
+    {
+        uint32_t q = (((index >> k) * 171u) >> 9);
+        if (q >= model->q_escape)
+            return model->q_escape + 1 + 8;
+        uint32_t r = index - q * (3u << k);
+        return q + 1 + ((r < (1u << k)) ? (k + 1) : (k + 2));
+    }
+
+    uint32_t q = index >> k;
     if (q >= model->q_escape)
         return model->q_escape + 1 + 8;
 
-    return q + 1 + model->k;
+    return q + 1 + k;
 }
 
 
@@ -1537,9 +1672,13 @@ static inline bool load_static_model(le_model* model, byte_stream* stream)
     uint8_t k = stream->buffer[stream->pos++];
     uint8_t q_escape = stream->buffer[stream->pos++];
 
-    // k stores the raw-mode flag in bit 7 and a width / Rice parameter (<= LE_MAX_K) in the lower bits
-    if ((k & 0x7f) > LE_MAX_K)
-        k = (uint8_t)((k & 0x80) | LE_MAX_K);
+    uint8_t k_value = k & LE_K_PARAM_MASK;
+    if (k & LE_K_RAW)
+        k = (uint8_t)(LE_K_RAW | ((k_value > LE_MAX_K) ? LE_MAX_K : k_value));
+    else if (k & LE_K_GOLOMB3)
+        k = (uint8_t)(LE_K_GOLOMB3 | ((k_value > LE_MAX_GO3_K) ? LE_MAX_GO3_K : k_value));
+    else
+        k = (k_value > LE_MAX_K) ? LE_MAX_K : k_value;
 
     if (stream->pos + num_symbols > stream->length)
         return false;
