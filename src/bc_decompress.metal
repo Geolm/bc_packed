@@ -178,8 +178,8 @@ tile_bounds tile_bounds_get(uint strip_index, uint width_blocks, uint height_blo
 typedef struct
 {
     const device uint8_t* buffer;
-    uint64_t size;
-    uint64_t position;
+    uint32_t size;
+    uint32_t position;
     uint64_t bit_reservoir;
     uint32_t bits_available;
     bool overrun;
@@ -192,7 +192,13 @@ void bs_refill(thread bit_stream_t* s)
 {
     while (s->bits_available <= 56 && s->position < s->size)
     {
-        s->bit_reservoir |= (uint64_t)s->buffer[s->position] << s->bits_available;
+        uint32_t byte = (uint32_t)s->buffer[s->position];
+        uint32_t bits = s->bits_available;
+        uint32_t low = (uint32_t)s->bit_reservoir;
+        uint32_t high = (uint32_t)(s->bit_reservoir >> 32);
+        low |= (bits < 32) ? (byte << (bits & 31)) : 0;
+        high |= (bits < 32) ? ((bits > 24) ? (byte >> (32 - bits)) : 0) : (byte << (bits - 32));
+        s->bit_reservoir = (uint64_t)low | ((uint64_t)high << 32);
         s->bits_available += 8;
         s->position++;
     }
@@ -578,9 +584,13 @@ kernel void bcp_decompress_bc1(const device uint8_t* input [[buffer(0)]],
     if (strip_offset >= length)
         return;
 
+    const uint64_t stream_size = length - strip_offset;
+    if (stream_size > 0xFFFFFFFFull)
+        return;
+
     bit_stream_t compressed_stream;
     compressed_stream.buffer = input + strip_offset;
-    compressed_stream.size = length - strip_offset;
+    compressed_stream.size = (uint32_t)stream_size;
     compressed_stream.position = 0;
     compressed_stream.bit_reservoir = 0;
     compressed_stream.bits_available = 0;
@@ -970,9 +980,13 @@ void bc45_decode_strip(const device uint8_t* input,
     if (strip_offset >= length)
         return;
 
+    const uint64_t stream_size = length - strip_offset;
+    if (stream_size > 0xFFFFFFFFull)
+        return;
+
     bit_stream_t compressed_stream;
     compressed_stream.buffer = input + strip_offset;
-    compressed_stream.size = length - strip_offset;
+    compressed_stream.size = (uint32_t)stream_size;
     compressed_stream.position = 0;
     compressed_stream.bit_reservoir = 0;
     compressed_stream.bits_available = 0;
